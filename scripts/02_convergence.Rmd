@@ -1,0 +1,2881 @@
+---
+title: "Convergence analyses"
+author: "Lena Pagel"
+date: "2026-12-02"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE
+)
+Sys.setenv(LANG = "en")
+```
+
+This script contains the main analysis. 
+
+1) Create plot for visual overview of parameter development over the course of the experiment for one exemplary dyad.
+2) Model the five parameters with a Bayesian approach, for each dyad as a function of speaker, and communicative mode and their interaction.
+3) Plot modelling results.
+4) Also model these parameters for all other possible pseudo-dyads, i.e. pairings of individuals that did not in fact communicate with each other, to ensure that potential convergence is not merely an overall task effect.
+5) Plot modelling results for pseudo-data alongside real data.
+6) Create visualisations for multidimensionality (parameter and inter-dyad variability).
+
+The included features are:
+- duration of target word
+- f0 excursion during target window of interest (i.e. target syllable +/- one segment)
+- maximum of x-y-euclidean lip distance during target vowel (split up for target vowel type)
+- displacement of vertical tongue body during target window of interest (V-to-V between target vowel and preceding vowel, absolute distance between extrema, for subset "Milano" and "Manila")
+- maximum of tangential head velocity during target word
+
+Only the target word in corrective focus is included in this analysis.
+
+# General preparations
+
+```{r}
+setwd(dirname(rstudioapi::getSourceEditorContext()$path))
+```
+
+Load libraries.
+
+```{r}
+library(tidyverse)
+library(tidybayes)
+library(brms)
+library(posterior)
+library(ggplot2)
+library(patchwork)
+library(latex2exp)
+library(viridis)
+library(ragg)
+library(bayestestR)
+library(bayesplot)
+library(zoo)
+library(cowplot)
+library(fmsb)
+```
+
+Define colours for plotting.
+
+```{r}
+# grey for visualisation helps
+grey <- "#7f7f7f" # grey50
+
+# speaker types
+colour_A <- "#7ec19e"
+colour_B <- "#255e65"
+
+# convergence vs. divergence
+colour_converg <- "#724395"
+colour_diverg <- "black"
+colour_none <- "#C7C7C7"
+
+# real vs. pseudo dyads
+colour_realdyad <- "#724395"
+colour_pseudodyad <- "#7f7f7f"
+```
+
+Define paths.
+
+```{r}
+folder_tables <- "../data"
+folder_plots <- "../plots"
+folder_models <- "../models/02_convergence"
+```
+
+```{r}
+# Make sure all available cores are used parallely for computing
+options(mc.cores = parallel::detectCores())
+
+# Define dyads (for looping through all of them later)
+dyads <- sprintf("%02d", 1:15)
+params_ldmk <- c("dur_ldmk", "f0_ldmk", "lips_ldmk", "tbo_ldmk", "head_ldmk")
+params <- c("dur", "f0", "lips", "tbo", "head")
+```
+
+Load data.
+
+```{r}
+data_ldmk_full <- read_csv(file.path(folder_tables, "data.csv"))
+```
+
+Restrict to relevant (corrective focus only).
+
+```{r}
+data_ldmk <- data_ldmk_full %>% 
+  filter(focus == "corrective")
+```
+
+Turn columns into factors.
+
+```{r}
+data_ldmk <- data_ldmk %>% 
+  mutate(utt_id = factor(utt_id),
+         dyad = factor(dyad),
+         speaker_id = factor(speaker_id),
+         mode = factor(mode, levels = c("solo", "dialogue")),
+         int_round = factor(int_round),
+         speaker = factor(speaker),
+         utt_no = factor(utt_no),
+         city = factor(city, levels = c("milano", "benali", "medina", "manila")),
+         city_vow = factor(city_vow),
+         sent_id = factor(sent_id))
+```
+
+# 1) Exemplary visual exploration
+
+A measure (y-axis) is visualised over the course of the experiment (x-axis), including both the solo and the dialogue condition. We look at the two lines that emerge for the two speakers of a dyad and visually inspect if they converge towards each other over time.
+
+## Data wrangling
+
+Speakers produce different amounts of data points, i.e. utterance productions in the conditions of interest, for which landmarks are extracted. Therefore, it is difficult to directly relate their productions to each other. We want to indicate on the x-axis when the solo condition ends and the dialogue condition begins, and this should be the same for both speakers, regardless of the amount of utterances that they produced in each condition. We need to normalise the x-axis and plot the landmarks for each speaker proportionally to the amount that they produce in total, first per mode then overall.
+
+For further handling, the df needs to be split into 6 separate dfs (one per parameter), because not all rows have values for all parameter columns, which would mess with the further processing. 
+
+```{r}
+# Create function to get separate dfs
+split_df <- function(param) {
+  
+  # Filter to relevant parameter (include vowel column for lips)
+  if (param == "lips_ldmk") {
+    df <- data_ldmk %>%
+      select(utt_id, dyad, speaker_id, mode, speaker, city_vow, all_of(param))
+  } else {
+    df <- data_ldmk %>%
+      select(utt_id, dyad, speaker_id, mode, speaker, all_of(param))
+  }
+  
+  # Get info on how many rows were dropped
+  before <- nrow(df)
+  df <- df %>% drop_na(all_of(param))
+  after <- nrow(df)
+  message("Dropped ", before - after, " rows due to NA in ", param)
+  
+  df
+}
+
+# Run
+data_dur <- split_df("dur_ldmk")
+data_f0 <- split_df("f0_ldmk")
+data_lips <- split_df("lips_ldmk")
+data_lips_a <- data_lips %>% filter(city_vow == "a") %>% select(-city_vow)
+data_lips_i <- data_lips %>% filter(city_vow == "i") %>% select(-city_vow)
+data_tbo <- split_df("tbo_ldmk")
+data_head <- split_df("head_ldmk")
+
+# Combine into list
+df_list <- list(
+  dur = data_dur, 
+  f0 = data_f0, 
+  lips_a = data_lips_a, 
+  lips_i = data_lips_i, 
+  tbo = data_tbo, 
+  head = data_head
+)
+```
+
+Add rolling mean.
+
+The raw landmark values extracted from the utterances tend to vary a lot, so that it may be difficult to observe trends over the time course of the experiment. While we want to show the data with as little processing/modelling possible in this step of the analysis, we will add an additional line that is a bit more smooth, based on a rolling mean of the raw data. We use a moving window of 5 samples and a step size of 1, within a speaker and mode.
+
+```{r}
+# Compute rolling means with window size of 5
+compute_rollmean <- function(df) {
+  
+  # Find the column ending with "_ldmk"
+  param <- df %>%
+    select(ends_with("_ldmk")) %>%
+    names()
+  
+  # Compute rolling mean
+  df %>%
+    group_by(speaker_id, mode) %>%
+    mutate(
+      "{param}_rm" := rollapply(
+        .data[[param]],
+        width = 5,
+        FUN = function(z) mean(z, na.rm = TRUE),
+        fill = NA,
+        align = "center"
+      )
+    ) %>%
+    ungroup()
+}
+
+# Run for list of dfs
+df_list <- lapply(df_list, compute_rollmean)
+```
+
+Normalise time.
+
+The normalisation works as follows:
+The time course of the experiment will be normalised to a range from 0 to 1. First we want to find out an appropriate placement of the solo-dialogue boundary. Therefore we get the mean number of occurrences per mode for this dyad and calculate the dyad's mean boundary position proportional to the overall amount of occurrences. This proportional boundary is then used to normalise occ_numbers for each speaker of the dyad per mode to get equally spaced points either from 0 to boundary (solo) or from boundary to 1. 
+
+```{r}
+# Get proportional boundary
+compute_boundary <- function(df) {
+  df %>%
+    # Get durations of modes per speaker
+    group_by(dyad, mode, speaker) %>%
+    summarise(n_rows = n(), .groups = "drop") %>%
+    # Get means per dyad
+    group_by(dyad, mode) %>%
+    summarise(mean_occ_no_int = mean(n_rows), .groups = "drop") %>%
+    # Compute proportional boundary
+    group_by(dyad) %>%
+    summarise(
+      solo = mean_occ_no_int[mode == "solo"],
+      dialogue = mean_occ_no_int[mode == "dialogue"],
+      prop_bound = solo / (solo + dialogue),
+      .groups = "drop"
+    ) %>%
+    select(dyad, prop_bound)
+}
+int_prop_bound_list <- lapply(df_list, compute_boundary)
+
+# Normalise time per dyad (solo is 0 to boundary, dialogue boundary to 1)
+normalise_df <- function(df, int_prop_bound) {
+  df %>%
+    left_join(int_prop_bound, by = "dyad") %>% 
+    group_by(dyad, speaker, mode) %>%
+    mutate(
+      n_rows = n(),
+      boundary_val = first(prop_bound),
+      occ_no_norm = case_when(
+        mode == "solo" ~ seq(0, boundary_val[1], length.out = n_rows[1]),
+        mode == "dialogue" ~ seq(boundary_val[1], 1, length.out = n_rows[1])
+      )
+    ) %>%
+    ungroup() %>% 
+    select(-n_rows, -boundary_val)
+}
+df_list <- Map(normalise_df, df_list, int_prop_bound_list)
+```
+
+## Plot
+
+For dyad 15 only, as an example.
+
+```{r}
+meta_info <- list(
+  dur = list(
+    title = "Duration",
+    ylab  = "duration (ms)"
+  ),
+  f0 = list(
+    title = "F0",
+    ylab  = "F0 (st)"
+  ),
+  lips_a = list(
+    title = "Lips /a/",
+    ylab  = "lip distance (mm)"
+  ),
+  lips_i = list(
+    title = "Lips /i/",
+    ylab  = "lip distance (mm)"
+  ),
+  tbo = list(
+    title = "Tongue body",
+    ylab  = "vert. tongue (mm)"
+  ),
+  head = list(
+    title = "Head",
+    ylab  = "head velocity (mm/s)"
+  )
+)
+
+viz_speakers_rollmean <- function(df, title, ylab) {
+  
+  # Automatically get parameter columns
+  y_param <- df %>% select(ends_with("_ldmk")) %>% names()
+  y_param_rm <- paste0(ensym(y_param), "_rm")
+
+  # Plot
+  df %>% 
+    filter(dyad == "15") %>%
+    ggplot(aes(x = occ_no_norm, y = !!sym(y_param), group = speaker, 
+               colour = speaker, shape = speaker)) +
+    # Add visual help
+    geom_vline(aes(xintercept = prop_bound), 
+               color = "black", linetype = "solid", linewidth = 0.5)  +
+    geom_text(aes(x = prop_bound, y = Inf, label = "dialogue"),
+              vjust = 1.3, hjust = -0.1, size = 3, color = "black",
+              inherit.aes = FALSE) +
+    geom_text(aes(x = prop_bound, y = Inf, label = "solo"),
+              vjust = 1.3, hjust = 1.2, size = 3, color = "black",
+              inherit.aes = FALSE) +
+    # What to plot
+    geom_line(linewidth = 0.3, alpha = 0.3) +
+    geom_point(size = 0.5, shape = 16, alpha = 0.3) +
+    geom_line(aes(y = !!sym(y_param_rm), colour = speaker), linewidth = 1.2) +
+    # Axes
+    labs(title = title, y = ylab, x = NULL) +
+    # Appearance
+    scale_colour_manual(name = "speaker", limits = c("A", "B"), values = c(colour_A, colour_B)) +
+    scale_shape_manual(name = "speaker", limits = c("A", "B"), values = c(16, 18)) +
+    theme_classic() +
+    theme(legend.position = "bottom",
+          axis.text.x = element_blank(),
+          axis.ticks.x = element_blank(),
+          plot.title = element_text(face="bold"),
+          legend.margin = margin(t = 0, r = 0, b = -5, l = 0))
+  }
+
+# Generate plots for each df in df_list
+plots_list <- Map(
+  function(df, param_name) {
+    viz_speakers_rollmean(
+      df,
+      title = meta_info[[param_name]]$title,
+      ylab  = meta_info[[param_name]]$ylab
+    )
+  },
+  df_list,
+  names(df_list)
+)
+```
+
+## Layout & save
+
+```{r}
+combined_viz_plot <- patchwork::wrap_plots(plots_list, ncol = 6, guides = "collect") &
+  theme(legend.position = "bottom")
+combined_viz_plot <- cowplot::ggdraw(combined_viz_plot) +
+  cowplot::draw_label(
+    "normalised experiment time",
+    x = 0.525, y = 0.16,
+    hjust = 0.5, vjust = 0,
+    size = 11
+  )
+combined_viz_plot
+
+ggsave(filename = paste0(folder_plots, "viz_dyad15.png"), plot = combined_viz_plot, width = 10, height = 2.2, dpi = 600)
+```
+
+# 2) Bayesian modeling
+
+One model is fitted per parameter x dyad (or for lips: parameter x dyad x vowel) combination.
+
+Fit models with a structure of:
+parameter ~ speaker * mode +
+(1 + mode | city)
+
+## Explore data
+
+We want to find out what our data look like per parameter, before fitting the models. Therefore, we want to find out about the scale of the given parameter, plot the distribution, and inspect the number of data points that we have for each condition combination within a model.
+
+```{r}
+# Find out about scale per parameter
+get_param_scales <- function(param) {
+  if (param == "lips_ldmk") {
+    data <- data_ldmk %>% group_by(city_vow)
+  }
+  else {
+    data <- data_ldmk
+  }
+  data %>% 
+    summarise(
+      min = min(!!sym(param), na.rm = T),
+      max = max(!!sym(param), na.rm = T),
+      mean = mean(!!sym(param), na.rm = T)
+    ) %>% 
+    ungroup() %>% 
+    mutate(param = param, .before = 1) %>% 
+    mutate(
+      range = max - min,
+      range4 = range / 4,
+      range6 = range / 6,
+      range10 = range / 10
+    )
+}
+param_scales <- map_dfr(params_ldmk, get_param_scales)
+param_scales
+
+# Get scales per dyad
+get_param_scales_dyads <- function(param) {
+  if (param == "lips_ldmk") {
+    data <- data_ldmk %>% group_by(dyad, city_vow)
+  }
+  else {
+    data <- data_ldmk %>% group_by(dyad)
+  }
+  data %>% 
+    summarise(
+      min = min(!!sym(param), na.rm = T),
+      max = max(!!sym(param), na.rm = T),
+      mean = mean(!!sym(param), na.rm = T)
+    ) %>% 
+    ungroup() %>% 
+    mutate(param = param, .before = 1) %>% 
+    mutate(
+      range = max - min,
+      range4 = range / 4,
+      range6 = range / 6,
+      range10 = range / 10
+    )
+}
+param_scales_dyads <- map_dfr(params_ldmk, get_param_scales_dyads)
+sample_n(param_scales_dyads, 10)
+
+# Plot per dyad
+plot_scales_dyads <- function(y_param) {
+  data <- param_scales_dyads %>% filter(param == y_param)
+  data %>% 
+    ggplot(aes(x = dyad, y = mean)) +
+    geom_point(size = 3) +
+    geom_point(data = data_ldmk, aes(x = dyad, y = !!sym(y_param)), 
+               position = position_jitter(0.5), size = 0.2, alpha = 0.5, fill = "pink",
+               inherit.aes = F) +
+    geom_errorbar(aes(ymin = min, ymax = max)) +
+    ggtitle(y_param) +
+    (if (y_param == "lips_ldmk") facet_wrap(~ city_vow) else NULL)
+}
+for (p in params_ldmk) {
+  print(plot_scales_dyads(p))
+}
+
+# Plot histogram of distribution, with binwidth dependent on scale
+plot_distribution <- function(param) {
+  rng <- param_scales %>% 
+    filter(param == !!param) %>% 
+    summarise(range = max(max, na.rm = TRUE) - min(min, na.rm = TRUE)) %>% 
+    pull(range)
+  bw <- rng / 30
+  data_ldmk %>% 
+    ggplot(aes(x = !!sym(param))) +
+    geom_histogram(binwidth = bw) +
+    ggtitle(param) +
+    (if (param == "lips_ldmk") facet_wrap(~ city_vow) else NULL)
+}
+
+for (p in params_ldmk) {
+  print(plot_distribution(p))
+}
+
+# Find out number of data points per condition combination
+# Note that we don't have fixed effects per city, but random effects
+get_data_point_counts <- function(y_param) {
+  data_ldmk %>% 
+    group_by(dyad, speaker, mode, city) %>% 
+    select(dyad, speaker, mode, city, !!sym(y_param)) %>% 
+    drop_na() %>%
+    summarise(
+      !!paste0("n_", y_param) := n(),
+      .groups = "drop"
+    )
+}
+counts_list <- lapply(params_ldmk, get_data_point_counts)
+all_counts <- reduce(counts_list, left_join, by = c("dyad", "speaker", "mode", "city"))
+
+# Plot counts
+plot_counts <- function(param) {
+  col <- paste0("n_", param)
+  all_counts %>% 
+    ggplot(aes(x = dyad, y = !!sym(col))) +
+    geom_text(aes(label = !!sym(col)),
+              position = position_jitter(0.1)) +
+    ggtitle(param) 
+}
+for (p in params_ldmk) {
+  print(plot_counts(p))
+}
+```
+
+## Define priors
+
+We define weakly informative priors for the main effects regression coefficients (b). We use a normal distribution centred around 0, with a SD varying per parameter due to the different scales. These priors are the result of an assessment of prior predictive checks (see below). 
+
+```{r}
+priors <- list(
+  dur = c(
+    prior(normal(450, 200), class = "Intercept"),
+    prior(normal(0, 30), class = "b")),
+  f0 = c(
+    prior(normal(log(3), 0.8), class = "Intercept"), # corresponds to centreing baseline around 3 st with 95% between 0.6 - 14.4 st
+    prior(normal(0, 0.3), class = "b"), # corresponds to 95 % of effects within 0.5 - 1.8 multiplicative of baseline in either direction (effect size of -1.3 - +2.4 st)
+    prior(exponential(1), class = "sigma")),
+  lips = list(
+    a = c(
+      prior(normal(31, 15), class = "Intercept"),
+      prior(normal(0, 2), class = "b")),
+    i = c(
+      prior(normal(28, 15), class = "Intercept"),
+      prior(normal(0, 2), class = "b"))
+  ),
+  tbo = c(
+    prior(normal(13, 10), class = "Intercept"),
+    prior(normal(0, 2), class = "b")),
+  head = c(
+    prior(normal(log(40), 0.8), class = "Intercept"), # corresponds to centring baseline around 40 mm/s with 95% between 8 - 191 mm/s
+    prior(normal(0, 0.3), class = "b"), # corresponds to 95 % of effects within 0.5 - 1.8 multiplicative of baseline in either direction (effect size of -18 - 32 mm/s)
+  prior(exponential(1), class = "sigma"))
+)
+```
+
+## Fit
+
+(It takes approx. 10-15 min to run the per-dyad models for one parameter.)
+
+```{r}
+# Select if models should be run (= TRUE) or loaded (= FALSE)
+# Note that models will need to be run once when first running the script
+fit_models = TRUE
+
+# Define model function
+fit_brm_models <- function(param) {
+  models <- list()
+  param_short <- strsplit(param, "_")[[1]][1]
+  
+  # Depending on parameter, either run per vowel or just once
+  if (param_short == "lips") {
+    vowels <- c("a", "i")
+  } else {
+    vowels <- ""
+  }
+  
+  for (this_vow in vowels) {
+    # # Note: For testing only
+    # for (this_dyad in dyads[2]) {
+    for (this_dyad in dyads) {
+      if (this_vow != "") {
+        data <- data_ldmk %>% filter(dyad == this_dyad, city_vow == this_vow)
+        suffix <- paste0("_", this_vow)
+        these_priors <- priors[["lips"]][[this_vow]]
+      } else {
+        data <- data_ldmk %>% filter(dyad == this_dyad) 
+        suffix = ""
+        these_priors <- priors[[param_short]]
+      }
+      
+      # Set family based on parameter
+      if (param_short %in% c("f0", "head")) {
+        this_family = lognormal()
+      } else {
+        this_family = gaussian()
+      }
+      
+      model_name <- paste0("mdl_", param_short, suffix, "_", this_dyad)
+
+      # Formula
+      formula <- as.formula(str_c(
+        param,
+        "~ speaker + mode + speaker * mode + ",
+        
+        # Random intercept for each level of city, random slope of mode for each city, plus an estimated correlation between intercepts and slopes
+        "(1 + mode | city)"
+  
+      ))
+      
+      models[[model_name]] <- brm(
+        formula,
+        data = data,
+        family = this_family,
+        prior = these_priors,
+        
+        seed = 42,
+        chains = 4,
+        cores = parallel::detectCores(),
+        control = list(adapt_delta = 0.999, max_treedepth = 10),
+        iter = 9000, warmup = 3000)
+    }
+  }
+  return(models)
+}
+
+# Run for each of the 5 parameters per dyad
+if (fit_models == TRUE) {
+  mdls_dur <- fit_brm_models("dur_ldmk")
+  save(list = "mdls_dur", file = file.path(folder_models, "mdls_dur.RData"))
+} else {
+  load(file.path(folder_models, "mdls_dur.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_f0 <- fit_brm_models("f0_ldmk")
+  save(list = "mdls_f0", file = file.path(folder_models, "mdls_f0.RData"))
+} else {
+  load(file.path(folder_models, "mdls_f0.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_lips <- fit_brm_models("lips_ldmk")
+  save(list = "mdls_lips", file = file.path(folder_models, "mdls_lips.RData"))
+} else {
+  load(file.path(folder_models, "mdls_lips.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_tbo <- fit_brm_models("tbo_ldmk")
+  save(list = "mdls_tbo", file = file.path(folder_models, "mdls_tbo.RData"))
+} else {
+  load(file.path(folder_models, "mdls_tbo.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_head <- fit_brm_models("head_ldmk")
+  save(list = "mdls_head", file = file.path(folder_models, "mdls_head.RData"))
+} else {
+  load(file.path(folder_models, "mdls_head.RData"))
+}
+
+# Get nested list of model lists
+list_mdls <- list(
+  dur = mdls_dur,
+  f0 = mdls_f0,
+  lips = mdls_lips,
+  tbo = mdls_tbo,
+  head = mdls_head
+  )
+```
+
+## Inspect
+
+Speaker A, solo: Intercept
+Speaker B, solo: Intercept + speakerB
+Speaker A, dialogue: Intercept + modedialogue
+Speaker B, dialogue: Intercept + speakerB + modedialogue + speakerB:modedialogue
+
+```{r}
+# Inspect names
+names(mdls_dur)
+names(mdls_f0)
+names(mdls_lips)
+names(mdls_tbo)
+names(mdls_head)
+
+# Inspect exemplary summaries
+summary(mdls_dur[["mdl_dur_03"]])
+summary(mdls_f0[["mdl_f0_01"]])
+summary(mdls_lips[["mdl_lips_a_08"]])
+summary(mdls_tbo[["mdl_tbo_02"]])
+summary(mdls_head[["mdl_head_13"]])
+
+# Check priors
+prior_summary(mdls_dur[["mdl_dur_03"]])
+prior_summary(mdls_f0[["mdl_f0_01"]])
+prior_summary(mdls_lips[["mdl_lips_a_08"]])
+prior_summary(mdls_tbo[["mdl_tbo_02"]])
+prior_summary(mdls_head[["mdl_head_13"]])
+```
+
+Check divergent transitions. (There are a few in dur, f0 and head, but more in tbo and especially in lips.)
+
+```{r}
+check_divergences <- function(model_list) {
+  sapply(model_list, function(mod) {
+    np <- nuts_params(mod)
+    div <- subset(np, Parameter == "divergent__")
+    sum(div$Value)
+  })
+}
+
+lapply(list_mdls, check_divergences)
+
+# Get a df of models and parameters where divergent transitions occur
+get_divergences_df <- function(model_list) {
+  map_dfr(model_list, function(mod) {
+    np <- nuts_params(mod)
+    div <- np %>% filter(Parameter == "divergent__")
+    
+    tibble(
+      n_divergences = sum(div$Value)
+    )
+  }, .id = "model_name") %>%
+    filter(n_divergences > 0)
+}
+
+divergences_df <- map_dfr(list_mdls, get_divergences_df, .id = "param")
+sample_n(divergences_df, 10)
+```
+
+Let's zoom into these divergent transitions using HMC diagnostics. This section relies on https://academic.oup.com/jrsssa/article/182/2/389/7070184.
+
+We create two diagnostics plots for each model where divergences occur. A parallel co-ordinates plot and a scatter plot. The first plot is created with mcmc_parcoord() and shows the draws for the three fixed effects, with divergent transitions highlighted. The second is created with mcmc_scatter() and is a bivariate plot of the fixed effects coefficients mode (y-axis) against speaker (x-axis), with divergent transitions highlighted.
+
+The idea is that sometimes, stable trajectories are flagged as divergent, but these false positives can be identified by visually checking whether the samples that are generated from divergent trajectories are distributed in the same way as the non-divergent trajectories. 
+
+```{r}
+make_divergence_plots <- function(mdl, mdl_name, param) {
+  posterior_array <- as_draws_array(mdl)
+  hmc_diag <- nuts_params(mdl)
+  
+  pars_to_plot <- c("b_speakerB", "b_modedialogue", "b_speakerB:modedialogue")
+  dyad <- str_sub(mdl_name, -2, -1)
+  if (param %in% c("lips")) {
+    # Extract vowel
+    vowel <- sub("^.*_([ai])_.*$", "\\1", mdl_name)
+  }
+  
+  # Parallel coordinate plot
+  div_style_parcoord <- parcoord_style_np(div_color = "green", div_size = 0.3, div_alpha = 0.4)
+  parcoord_plot <- mcmc_parcoord(
+    posterior_array,
+    regex_pars = pars_to_plot,
+    size = 0.15,
+    alpha = 0.2,
+    np = hmc_diag,
+    np_style = div_style_parcoord
+  ) + theme_classic() +
+    if (param %in% c("lips")) {
+      ggtitle(paste(param, "-", vowel, "-", dyad))
+    } else {
+      ggtitle(paste(param, "-", dyad))
+    }
+  
+  # Scatter plot
+  div_style_scatter <- scatter_style_np(div_color = "green", div_size = 2.5, div_alpha = 0.75)
+  scatter_plot <- mcmc_scatter(
+    posterior_array,
+    pars = c("b_speakerB", "b_modedialogue"),
+    np = hmc_diag,
+    np_style = div_style_scatter,
+    size = 1.5,
+    alpha = 2/3
+  ) + theme_classic() +
+    if (param %in% c("lips")) {
+      ggtitle(paste(param, "-", vowel, "-", dyad))
+    } else {
+      ggtitle(paste(param, "-", dyad))
+    }  
+  list(parcoord = parcoord_plot, scatter = scatter_plot)
+}
+
+# Create plots per model
+plots_list <- divergences_df %>%
+  filter(n_divergences > 0) %>%
+  mutate(
+    mdl_obj = map2(param, model_name, ~ list_mdls[[.x]][[.y]]),
+    plots   = pmap(
+      list(mdl_obj, model_name, param),
+      function(mdl, mdl_name, param) make_divergence_plots(mdl, mdl_name, param)
+    ),
+    combined = map(plots, ~ .x$parcoord | .x$scatter)
+  )
+
+# Combine into one plot
+all_plots_layout <- wrap_plots(plots_list$combined, ncol = 5) +
+  plot_annotation(
+    title = "Divergence diagnostics – parallel co-ordinates and scatter plots",
+    theme = theme(plot.title = element_text(size = 18, face = "bold"))
+  )
+
+# Save
+n_rows <- ceiling(length(plots_list$combined) / 5)
+ggsave(
+  file.path(folder_plots, "model_checks/divergences_diagnostics.png"),
+  all_plots_layout, width = 20, height = n_rows * 2
+)
+```
+
+What to look out for?
+If an HMC algorithm were struggling to fit the respective model, the divergences would be clustered in the parameter space. We would observe a pattern in the divergences. If we do not, this indicates that the divergences that are found are most probably false positive results. Here, they look randomly distributed in all cases. 
+
+Now, on to the next check, if any Rhats (rounded to two decimals) are above 1.00. (No.)
+
+```{r}
+check_rhat <- function(model_list) {
+  sapply(model_list, function(mod) {
+    sum(round(posterior::rhat(mod), 2) > 1.00, na.rm = TRUE)
+  })
+}
+
+lapply(list_mdls, check_rhat)
+```
+
+Check if any bulk and tail effect sizes (ESS) are below 100. (No.)
+
+```{r}
+check_ess <- function(model_list, threshold = 100) {
+  do.call(rbind, lapply(names(model_list), function(name) {
+    mod <- model_list[[name]]
+    
+    bulk_vals <- as_draws_df(mod) %>% summarise_draws("ess_bulk")
+    tail_vals <- as_draws_df(mod) %>% summarise_draws("ess_tail")
+    
+    # Count how many parameters fall below the threshold
+    bulk_lt <- sum(bulk_vals$ess_bulk < threshold, na.rm = TRUE)
+    tail_lt <- sum(tail_vals$ess_tail < threshold, na.rm = TRUE)
+    
+    data.frame(model = name, bulk_lt_thresh = bulk_lt, tail_lt_thresh = tail_lt)
+  }))
+}
+
+lapply(list_mdls, check_ess)
+```
+
+Now let's check if the models could have generated the data by creating posterior predictive simulations (based on the model) and comparing it to the actual data. The blue lines are the simulated data, the black line the actual data. The black line should fall mostly into the blue lines.
+
+```{r}
+postpred_plots <- list()
+for (list_name in names(list_mdls)) {
+  models <- list_mdls[[list_name]]
+  
+  postpred_list <- lapply(names(models), function(model_name) {
+    pp_check(models[[model_name]], ndraws = 100) +
+      ggtitle(model_name) +
+            ggtitle(model_name) +
+      theme(plot.title = element_text(size = 10)) +
+      theme_classic()
+  })
+  
+  combined <- wrap_plots(postpred_list, ncol = 5, guides = "collect") +
+    plot_annotation(
+      title = paste0("Posterior predictive distributions - ", list_name),
+      theme = theme(
+        plot.title = element_text(size = 16, face = "bold"),
+        legend.position = "right"))
+  postpred_plots[[list_name]] <- combined
+}
+
+# Look at combined plots
+print(postpred_plots$dur) # good
+print(postpred_plots$f0) # good
+print(postpred_plots$lips) # good
+print(postpred_plots$tbo) # good
+print(postpred_plots$head) # not great but okay
+
+# Save
+ggsave(file.path(folder_plots, "model_checks/postpred_dur.png"), postpred_plots[["dur"]], width = 10, height = 6)
+ggsave(file.path(folder_plots, "model_checks/postpred_f0.png"), postpred_plots[["f0"]], width = 10, height = 6)
+ggsave(file.path(folder_plots, "model_checks/postpred_lips.png"), postpred_plots[["lips"]], width = 10, height = 6)
+ggsave(file.path(folder_plots, "model_checks/postpred_tbo.png"), postpred_plots[["tbo"]], width = 10, height = 6)
+ggsave(file.path(folder_plots, "model_checks/postpred_head.png"), postpred_plots[["head"]], width = 10, height = 6)
+```
+
+## Evaluate priors
+
+Perform prior predictive checks: We visualise simulations from the prior marginal distribution of the data (i.e. the predictions) and compare it to the observed data, to check the consistency of our expertise (in setting the priors) for the given data set. We do not want to find large inconsistencies between this distribution and our observed measurements. 
+
+This section relies on https://pablobernabeu.github.io/2022/bayesian-workflow-prior-determination-predictive-checks-and-sensitivity-analyses/.
+
+First, we fit our prior-only models.
+
+```{r}
+# This only needs to be run the first time the script is run. Then, this section can be skipped, saved models can be loaded below.
+
+# Define model function for prior-only model
+fit_brm_priorpred_models <- function(param) {
+  models <- list()
+  param_short <- strsplit(param, "_")[[1]][1]
+  
+  # Depending on parameter, either run per vowel or just once
+  if (param_short == "lips") {
+    vowels <- c("a", "i")
+  } else {
+    vowels <- ""
+  }
+  
+  for (this_vow in vowels) {
+    for (this_dyad in dyads) {
+      if (this_vow != "") {
+        data <- data_ldmk %>% filter(dyad == this_dyad, city_vow == this_vow)
+        suffix <- paste0("_", this_vow)
+        these_priors <- priors[["lips"]][[this_vow]]
+      } else {
+        data <- data_ldmk %>% filter(dyad == this_dyad) 
+        suffix = ""
+        these_priors <- priors[[param_short]]
+      }
+      
+      # Set family based on parameter
+      if (param_short %in% c("f0", "head")) {
+        this_family = lognormal()
+      } else {
+        this_family = gaussian()
+      }
+      
+      model_name <- paste0("mdl_priorpred_", param_short, suffix, "_", this_dyad)
+      
+      # Formula
+      formula <- as.formula(str_c(
+        param,
+        "~ speaker + mode + speaker * mode + ",
+        
+        # Random intercept for each level of city, random slope of mode for each city, plus an estimated correlation between intercepts and slopes
+        "(1 + mode | city)"
+  
+      ))
+      
+      models[[model_name]] <- brm(
+        formula,
+        data = data,
+        family = this_family,
+        prior = these_priors,
+        
+        # This is important to perform the prior predictive checks (different from full model)
+        sample_prior = "only",
+        
+        seed = 42,
+        chains = 4,
+        cores = parallel::detectCores(),
+        control = list(adapt_delta = 0.999, max_treedepth = 10),
+        iter = 2000, warmup = 1000) # different from full model - reduced
+    }
+  }
+  return(models)
+}
+
+# Run for each of the 5 parameters per dyad
+mdls_priorpred_dur <- fit_brm_priorpred_models("dur_ldmk")
+mdls_priorpred_f0 <- fit_brm_priorpred_models("f0_ldmk")
+mdls_priorpred_lips <- fit_brm_priorpred_models("lips_ldmk")
+mdls_priorpred_tbo <- fit_brm_priorpred_models("tbo_ldmk")
+mdls_priorpred_head <- fit_brm_priorpred_models("head_ldmk")
+
+# Save
+saveRDS(mdls_priorpred_dur, 
+        file = file.path(folder_models, "prior_only_mdls/mdls_priorpred_dur.rds"))
+saveRDS(mdls_priorpred_f0, 
+        file = file.path(folder_models, "prior_only_mdls/mdls_priorpred_f0.rds"))
+saveRDS(mdls_priorpred_lips, 
+        file = file.path(folder_models, "prior_only_mdls/mdls_priorpred_lips.rds"))
+saveRDS(mdls_priorpred_tbo, 
+        file = file.path(folder_models, "prior_only_mdls/mdls_priorpred_tbo.rds"))
+saveRDS(mdls_priorpred_head, 
+        file = file.path(folder_models, "prior_only_mdls/mdls_priorpred_head.rds"))
+```
+
+If not run, load prior-only models.
+
+```{r}
+mdls_priorpred_dur <- readRDS(
+  file.path(folder_models, "prior_only_mdls/mdls_priorpred_dur.rds"))
+mdls_priorpred_f0 <- readRDS(
+  file.path(folder_models, "prior_only_mdls/mdls_priorpred_f0.rds"))
+mdls_priorpred_lips <- readRDS(
+  file.path(folder_models, "prior_only_mdls/mdls_priorpred_lips.rds"))
+mdls_priorpred_tbo <- readRDS(
+  file.path(folder_models, "prior_only_mdls/mdls_priorpred_tbo.rds"))
+mdls_priorpred_head <- readRDS(
+  file.path(folder_models, "prior_only_mdls/mdls_priorpred_head.rds"))
+```
+
+Now, let's inspect them.
+
+```{r}
+# Get list of model lists
+list_mdls_priorpred <- list(
+  dur = mdls_priorpred_dur,
+  f0 = mdls_priorpred_f0,
+  lips = mdls_priorpred_lips,
+  tbo = mdls_priorpred_tbo,
+  head = mdls_priorpred_head
+  )
+
+# Plot
+priorpred_plots <- list()
+
+for (list_name in names(list_mdls_priorpred)) {
+  models <- list_mdls_priorpred[[list_name]]
+  
+  # List to store combined 4-row plots per model
+  model_plots <- lapply(names(models), function(model_name) {
+    
+    # Create 4 plots
+    draws_plot <- pp_check(models[[model_name]], ndraws = 200) +
+      ggtitle(paste0(model_name, " - draws")) +
+      theme(plot.title = element_text(size = 10)) +
+      {
+        if (grepl("f0|head", model_name)) {
+  scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+      theme_classic()
+
+    min_plot <- pp_check(models[[model_name]], type = "stat", stat = "min") +
+      xlab(NULL) +
+      ggtitle(paste0(model_name, " - min")) +
+      theme(plot.title = element_text(size = 10)) +
+      {
+        if (grepl("f0|head", model_name)) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+      theme_classic()
+
+    mean_plot <- pp_check(models[[model_name]], type = "stat", stat = "mean") +
+      xlab(NULL) +
+      ggtitle(paste0(model_name, " - mean")) +
+      theme(plot.title = element_text(size = 10)) +
+      {
+        if (grepl("f0|head", model_name)) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+      theme_classic()
+
+    max_plot <- pp_check(models[[model_name]], type = "stat", stat = "max") +
+      xlab(NULL) +
+      ggtitle(paste0(model_name, " - max")) +
+      theme(plot.title = element_text(size = 10)) +
+      {
+        if (grepl("f0|head", model_name)) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+      theme_classic()
+
+    # Combine vertically (4 rows)
+    draws_plot / min_plot / mean_plot / max_plot
+    })
+
+  # Combine all models in sub-list (columns)
+  combined <- wrap_plots(model_plots, nrow = 4, guides = "collect") +
+    plot_annotation(
+      title = paste0("Prior predictive distributions - ", list_name),
+      theme = theme(plot.title = element_text(size = 16, face = "bold"),
+                    legend.position = "bottom")
+    )
+  
+  priorpred_plots[[list_name]] <- combined
+}
+
+# Save
+ggsave(file.path(folder_plots, "model_checks/priorpred_dur.png"), priorpred_plots[["dur"]], width = 12, height = 15)
+ggsave(file.path(folder_plots, "model_checks/priorpred_f0.png"), priorpred_plots[["f0"]], width = 12, height = 15)
+ggsave(file.path(folder_plots, "model_checks/priorpred_lips.png"), priorpred_plots[["lips"]], width = 24, height = 15)
+ggsave(file.path(folder_plots, "model_checks/priorpred_tbo.png"), priorpred_plots[["tbo"]], width = 12, height = 15)
+ggsave(file.path(folder_plots, "model_checks/priorpred_head.png"), priorpred_plots[["head"]], width = 12, height = 15)
+```
+
+How to interpret the plots: These plots show the maximum, mean and minimum values of the observed data (\(y\), black line) and those of the predicted distribution (\(y_{rep}\), which stands for replications of the outcome, blue bins). The way of interpreting these plots is by comparing the observed data to the predicted distribution. The ideal scenario per plot is to have the respective observed minimum/mean/maximum value (\(y\)) overlap with the respective minimum/mean/maximum value if the predicted distribution (\(y_{rep}\)). While the overlap need not be absolute, the closer the observed and the predicted values are on the x-axis, the better.
+
+Prior evaluation: The priors (based on our expertise) seem to match the observed data well. The observed min/mean/max values are generally well-aligned, or at least not to far from, the mode of the prior distribution. This means we can keep them priors as they currently are.
+
+Now we also want to evaluate the SD of the priors and posteriors and look at their ratio.
+
+```{r}
+# Extract posteriors and summarise SDs for prior & posterior models
+extract_sd <- function(model_list, type_label = NULL) {
+  map_dfr(names(model_list), function(param_name) {
+    models <- model_list[[param_name]]
+
+    map_dfr(names(models), function(mdl_name) {
+      models[[mdl_name]] %>%
+        spread_draws(b_speakerB,
+                     b_modedialogue,
+                     `b_speakerB:modedialogue`) %>%
+        summarise(
+          sd_speaker = sd(b_speakerB),
+          sd_mode     = sd(b_modedialogue),
+          sd_interaction  = sd(`b_speakerB:modedialogue`)
+        ) %>%
+        mutate(
+          param = param_name,
+          mdl   = mdl_name,
+          type  = type_label,
+          .before = 1
+        )
+    })
+  })
+}
+
+prior_sds <- extract_sd(list_mdls_priorpred, type_label = "prior")
+post_sds  <- extract_sd(list_mdls, type_label = "post")
+prior_post_sds <- bind_rows(prior_sds, post_sds)
+
+# Make sure rows can be uniquely defined
+prior_post_sds <- prior_post_sds %>% 
+  mutate(dyad = str_extract(mdl, "\\d{2}$"),
+         vowel = str_extract(mdl, "(?<=_lips_)\\w(?=_)"))
+
+# Compare prior to posterior SDs
+comp_sds_df <- prior_post_sds %>%
+  pivot_wider(
+    id_cols = c(param, dyad, vowel),
+    names_from = type,
+    values_from = starts_with("sd_")
+  ) %>%
+  mutate(
+    ratio_sd_speaker = sd_speaker_post / sd_speaker_prior,
+    ratio_sd_mode     = sd_mode_post / sd_mode_prior,
+    ratio_sd_interaction  = sd_interaction_post / sd_interaction_prior
+  ) %>% 
+  group_by(param, vowel) %>% 
+  summarise(
+    min_ratio_sd_speaker = min(ratio_sd_speaker),
+    max_ratio_sd_speaker = max(ratio_sd_speaker),
+    mean_ratio_sd_speaker = mean(ratio_sd_speaker),
+    min_ratio_sd_mode = min(ratio_sd_mode),
+    max_ratio_sd_mode = max(ratio_sd_mode),
+    mean_ratio_sd_mode = mean(ratio_sd_mode),
+    min_ratio_sd_interaction = min(ratio_sd_interaction),
+    max_ratio_sd_interaction = max(ratio_sd_interaction),
+    mean_ratio_sd_interaction = mean(ratio_sd_interaction),
+    .groups = "drop"
+  )
+
+comp_sds_df
+```
+
+```{r}
+# Empty workspace
+rm(list_mdls_priorpred, mdls_priorpred_dur, mdls_priorpred_f0, mdls_priorpred_lips, mdls_priorpred_tbo, mdls_priorpred_head, priorpred_plots)
+```
+
+## Extract results
+
+### Conditional means
+
+We want predicted means for combinations of predictors (the conditional model means that include random effects prediction for the conditioning values). They are extracted from the model using the conditional_effects() function from brms. It computes posterior expected predictions for speaker-mode pairs and summarises those posterior draws with point estimates and uncertainty. 
+
+In more detail: 
+A grid is built for all combinations of mode and speaker, and for any other predictors in the model it picks default conditioning values (by default continuous predictors are set to their mean, factors to their reference level). Using "method = "posterior_epred"", posterior expected predictions are computed for each row of the grid (posterior draws of the expected value, i.e. the mean of the posterior predictive distribution). These posterior draws are summarised in terms of estimate, error, lower and upper CI boundaries (set to 95% here). Using "robust = FALSE" means the point estimate is the mean of the posterior draws, the error is the standard deviation, and CI is the quantile (instead of median, median absolute deviation, and HDI).
+
+The conditional means are always on the response scale, also for F0 and head (st and mm/s).
+
+```{r}
+# Get conditional means, using conditional_effects() function from brms
+extract_ce <- function(mdl) {
+  conditional_effects(
+    mdl, 
+    effects = "mode:speaker", 
+    prob = 0.95,
+    robust = FALSE, 
+    method = "posterior_epred") 
+}
+
+# Run for all models in the nested list
+extract_all_ce <- function(models_list) {
+  result <- list()
+  for (param in names(models_list)) {
+    models <- models_list[[param]]
+    for (mdl_name in names(models)) {
+      ce <- extract_ce(models[[mdl_name]])
+      result[[mdl_name]] <- list(
+        param = param,
+        mdl_name = mdl_name,
+        ce = ce
+      )
+    }
+  }
+  return(result)
+}
+
+ce_all <- extract_all_ce(list_mdls)
+
+# Inspect - plot exemplary
+ce_all[["mdl_dur_03"]]$ce
+ce_all[["mdl_dur_03"]]$ce[[1]]
+ce_all[["mdl_f0_01"]]$ce
+ce_all[["mdl_f0_01"]]$ce[[1]]
+ce_all[["mdl_tbo_09"]]$ce
+ce_all[["mdl_tbo_09"]]$ce[[1]]
+
+# Turn into df
+ce_into_df <- function(ce_entry) {
+  
+  # Get some condition columns
+  mdl_name <- ce_entry$mdl_name
+  param <- ce_entry$param
+  
+  # Add vowels for lips
+  vowel <- NA
+  if (param %in% c("lips")) {
+    vowel <- sub("^mdl_\\w+?_([ai])_\\d{2}$", "\\1", mdl_name)
+  }
+  
+  # Get point estimates, lower and upper CIs
+  ce_entry$ce[[1]] %>%
+    select(speaker, mode, estimate__, lower__, upper__) %>%
+    mutate(
+      model = mdl_name,
+      param = param,
+      dyad = sub(".*_(\\d{2})$", "\\1", mdl_name),
+      vowel = vowel
+    )
+}
+
+cond_means_df <- bind_rows(lapply(ce_all, ce_into_df))
+
+# Renaming
+cond_means_df <- cond_means_df %>% 
+  rename(mu = estimate__,
+         mu_lci = lower__,
+         mu_hci = upper__) %>% 
+  select(param, vowel, dyad, speaker, mode, mu, mu_lci, mu_hci)
+```
+
+### Posterior distributions & betas
+
+Extract posterior samples, for the effect of speaker (i.e. between-speaker distance) in solo, the between-speaker distance in dialogue, the respective absolute distances (because we are not interested in who has the higher or lower values), and the difference in absolute between-speaker distances from solo to dialogue. 
+
+We also use these posteriors to get point estimates (as the mean) and CIs (as 95% quantiles) for each distribution.
+
+```{r}
+# Define function to get posterior draws
+extract_posteriors <- function(mdl, mdl_name) {
+  draws <- as_draws_df(mdl) %>% 
+    mutate(model = mdl_name,
+           param = sub("^mdl_(.*?)_.*$", "\\1", mdl_name),
+           dyad = sub(".*_(\\d{2})$", "\\1", mdl_name))
+
+  # If vowel is in model name (for lips)
+  if (grepl("^mdl_lips_[ai]_\\d{2}$", mdl_name)) {
+    draws$vowel <- sub("^mdl_\\w+?_([ai])_\\d{2}$", "\\1", mdl_name)
+  } else {
+    draws$vowel <- NA
+  }
+
+  return(draws)
+}
+
+# Run for all lists and models
+posterior_df_wide <- bind_rows(
+  unlist(lapply(list_mdls, function(model_list) {
+    lapply(names(model_list), function(nm) {
+      extract_posteriors(model_list[[nm]], mdl_name = nm)
+    })
+  }), recursive = FALSE)
+)
+
+# Compute speaker distances and absolute change
+posterior_df_wide <- posterior_df_wide %>% 
+  mutate(
+    B_solo = b_speakerB, # B in solo relative to A in solo
+    B_dialogue = b_speakerB + `b_speakerB:modedialogue`, # B in dialogue relative to A in dialogue
+    B_solo_abs = abs(B_solo),
+    B_dialogue_abs = abs(B_dialogue),
+    B_diff_abs_change = B_dialogue_abs - B_solo_abs # change in absolute between-speaker differences
+  ) %>%
+  select(.draw, dyad, param, vowel, 
+         B_solo,
+         B_dialogue,
+         B_solo_abs,
+         B_dialogue_abs,
+         B_diff_abs_change)
+
+# Get into long format
+posterior_df <- posterior_df_wide %>%
+  pivot_longer(
+    cols = c(starts_with("B_")),
+    names_to = "effect",
+    values_to = "estimate"
+  ) %>%
+  mutate(effect = factor(effect, levels = c(
+    "B_solo",
+    "B_dialogue",
+    "B_solo_abs",
+    "B_dialogue_abs",
+    "B_diff_abs_change"
+  )))
+```
+
+Now we want to get point estimates and CIs for the effects of speaker in solo, speaker in dialogue, and the difference between them.
+
+```{r}
+# Get point estimates as posterior means
+posterior_summary_df <- posterior_df_wide %>%
+  group_by(param, vowel, dyad) %>%
+  summarise(
+    beta_hat_solo = mean(B_solo_abs),
+    beta_hat_dialogue = mean(B_dialogue_abs),
+    beta_hat_ds = mean(B_diff_abs_change),
+    beta_ds_lci = quantile(B_diff_abs_change, 0.025),
+    beta_ds_hci = quantile(B_diff_abs_change, 0.975),
+    .groups = "drop"
+  )
+```
+
+### Hypothesis testing
+
+We want to test whether the absolute difference between speakers is smaller in the dialogue than in the solo condition.
+
+We define the hypothesis:
+The absolute difference between speakers is smaller in the dialogue than in the solo condition. 
+Or: (|B - A| in dialogue) < (|B - A| in solo)
+
+In solo, the difference between A and B := speakerB
+In dialogue, the difference between A and B := speakerB + speakerB:modedialogue
+
+```{r}
+# Compute probabilities of the hypothesis using the brms function
+test_hypothesis <- function(list_mdls, hyp) {
+  result <- list()
+
+  for (param in names(list_mdls)) {
+    models <- list_mdls[[param]]
+    
+    # Run hypothesis function
+    for (mdl_name in names(models)) {
+      h <- hypothesis(models[[mdl_name]], hyp)
+      
+      # Some wrangling
+      hyp_df <- h$hypothesis %>% as_tibble() %>%
+        rename(
+          prob_converg = `Post.Prob`
+        ) %>% 
+        mutate(
+          mdl = mdl_name,
+          parts = str_split(mdl, "_"),
+          vowel = sapply(parts, function(x) if(length(x) == 4) x[length(x)-1] else NA),
+          dyad = sapply(parts, function(x) x[length(x)]),
+          param = param,
+          prob_diverg = 1 - prob_converg,
+          star_converg = case_when(
+            prob_converg > 0.9 & prob_converg < 0.95 ~ ".",
+            prob_converg > 0.95 ~ "*",
+            prob_converg > 0.99 ~ "**",
+            prob_converg > 0.999 ~ "***",
+            TRUE ~ ""
+          ),
+          star_diverg = case_when(
+            prob_diverg > 0.9 & prob_diverg < 0.95 ~ ".",
+            prob_diverg > 0.95 ~ "*",
+            prob_diverg > 0.99 ~ "**",
+            prob_diverg > 0.999 ~ "***",
+            TRUE ~ ""
+          ),
+          evid = case_when(
+            prob_converg > 0.9 ~ "converg",
+            prob_diverg > 0.9 ~ "diverg",
+            TRUE ~ "none"
+          )
+        ) %>% 
+        select(param, vowel, dyad, prob_converg, prob_diverg, star_converg, star_diverg, evid)
+      
+      result <- append(result, list(hyp_df))
+    }
+  }
+  
+  bind_rows(result)
+}
+
+# Run
+hypothesis_results_df <- test_hypothesis(list_mdls, "abs(speakerB + speakerB:modedialogue) < abs(speakerB)")
+
+# Add point estimates of differences
+betas_hypothesis_results_df <- hypothesis_results_df %>% 
+  left_join(posterior_summary_df, by = c("param", "vowel", "dyad")) %>% 
+  select(param, vowel, dyad, beta_hat_solo, beta_hat_dialogue, beta_hat_ds, beta_ds_lci, beta_ds_hci,
+         prob_converg, prob_diverg, star_converg, star_diverg, evid)
+```
+
+Now we know which dyads robustly converge towards each other (or diverge from each other) in which parameter.
+
+## Save / Load dfs
+
+```{r}
+write_csv(cond_means_df, file.path(folder_tables, "cond_means.csv"))
+write_csv(posterior_df, file.path(folder_tables, "posterior_draws.csv"))
+write_csv(betas_hypothesis_results_df, file.path(folder_tables, "betas_hypothesis_results.csv"))
+```
+
+If the section above is not run, load dfs.
+
+```{r}
+cond_means_df <- read_csv(file.path(folder_tables, "cond_means.csv"))
+posterior_df <- read_csv(file.path(folder_tables, "posterior_draws.csv"))
+betas_hypothesis_results_df <- read_csv(file.path(folder_tables, "betas_hypothesis_results.csv"))
+```
+
+In any case, turn some columns into factors.
+
+```{r}
+factorise <- function(df) {
+  df <- df %>%
+    mutate(
+      dyad = factor(dyad),
+      param = factor(param)
+    )
+  if ("mode" %in% names(df)) {
+    df <- df %>%
+      mutate(mode = factor(mode, levels = c("solo", "dialogue")))
+  }
+  return(df)
+}
+
+cond_means_df <- factorise(cond_means_df)
+posterior_df <- factorise(posterior_df)
+betas_hypothesis_results_df <- factorise(betas_hypothesis_results_df)
+
+# Get table of dyads that converge (hypothesis result > 0.9)
+converg_dyads <- betas_hypothesis_results_df %>% select(dyad, param, vowel, evid) %>% 
+  filter(evid == "converg")
+```
+
+# 3) Plot modelling results
+
+In this section, we want to create plots only for those parameter x dyad / parameter x vowel x dyad combinations where we find convergence. We create one plot per parameter with facets per dyad (and vowel, if applicable). For each dyad, we want to show the conditional means (per speaker and mode) on the left and the posterior difference distribution of beta_ds (how much the speaker difference is decreased in dialogue compared to solo) on the right. Additionally, the posterior probability of this effect is included.
+
+## Conditional means
+
+```{r}
+# Add info on evidence to df
+cond_means_df <- cond_means_df %>%
+  left_join(converg_dyads, by = c("dyad", "param", "vowel"))
+
+# Prepare by getting y-axis limits 
+get_ylims_cm <- function(y_param) {
+  data <- cond_means_df %>% 
+    filter(evid == "converg" & param == y_param)
+  c(
+    min(data[["mu_lci"]], na.rm = TRUE), 
+    max(data[["mu_hci"]], na.rm = TRUE)
+  )
+}
+ylims_cm_list <- setNames(lapply(params, get_ylims_cm), params)
+```
+
+Plot.
+
+```{r}
+# Define arguments
+meta_info <- list(
+  dur = list(
+    ylab_name = "duration (ms)"),
+  f0 = list(
+    ylab_name = "F0 (st)"),
+  lips = list(
+    ylab_name = "lip distance (mm)"),
+  tbo = list(
+    ylab_name = "vert. tongue body (mm)"),
+  head = list(
+    ylab_name = "head velocity (mm/s)")
+)
+
+# Create function to plot
+plot_cm_subset <- function(df, param_name, dyad_val, vowel_val = NA) {
+  
+  # Data prep
+  df_sub <- df %>%
+    filter(param == param_name,
+           dyad == dyad_val,
+           is.na(vowel) == is.na(vowel_val),
+           if (!is.na(vowel_val)) vowel == vowel_val else TRUE,
+           evid == "converg")
+  ylim = ylims_cm_list[[param_name]]
+  ylab_name <- meta_info[[param_name]]$ylab_name
+  
+  # Plot
+  ggplot(df_sub, aes(x = mode, y = mu, colour = speaker, group = speaker)) +
+    # What to plot
+    geom_errorbar(aes(ymin = mu_lci, ymax = mu_hci),
+                  linewidth = 0.7, width = 0.5, position = position_dodge(width = 0.1)) +
+    geom_line(aes(colour = speaker), linewidth = 0.5, linetype = "dashed") +
+    geom_point(size = 1.3, stroke = 1, position = position_dodge(width = 0.1)) +
+    # Axes
+    labs(
+      title = NULL,
+      y = ylab_name,
+      x = "mode"
+    ) +
+    scale_x_discrete(labels = c("sol.", "dial.")) + 
+    coord_cartesian(ylim = ylim) +
+    # Appearance
+    scale_colour_manual(values = c(colour_A, colour_B), name = "speaker") +
+    theme_classic() +
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(face = "bold", size = 12)
+    )
+}
+
+# Loop through all parameters and dyads
+cm_plots <- list()
+
+for (param_name in params) {
+  df_param <- cond_means_df %>% filter(param == param_name, evid == "converg")
+  
+  if ("vowel" %in% colnames(df_param) && any(!is.na(df_param$vowel))) {
+    combos <- df_param %>% distinct(dyad, vowel)
+  } else {
+    combos <- df_param %>% distinct(dyad) %>% mutate(vowel = NA)
+  }
+  
+  for (i in seq_len(nrow(combos))) {
+    dyad_val <- combos$dyad[i]
+    vowel_val <- combos$vowel[i]
+
+    plot_id <- paste(param_name, dyad_val,
+                     if (!is.na(vowel_val)) vowel_val else "NA", sep = "_")
+
+    cm_plots[[plot_id]] <- plot_cm_subset(
+      cond_means_df, param_name, dyad_val, vowel_val
+    )
+  }
+}
+
+# Inspect exemplary
+names(cm_plots)
+cm_plots[["f0_14_NA"]]
+cm_plots[["lips_04_i"]]
+```
+
+## Posterior difference distributions
+
+Prepare.
+
+```{r}
+# Add info on evidence to df
+posterior_df <- posterior_df %>%
+  left_join(converg_dyads, by = c("dyad", "param", "vowel"))
+
+# Prepare by getting x-axis limits
+get_xlims_pdd <- function(y_param) {
+  data <- posterior_df %>%
+    filter(evid == "converg" & param == y_param & effect == "B_diff_abs_change")
+  c(
+    min(data[["estimate"]], na.rm = TRUE),
+    max(data[["estimate"]], na.rm = TRUE)
+  )
+}
+xlims_pdd_list <- setNames(lapply(params, get_xlims_pdd), params)
+```
+
+Plot.
+
+```{r}
+# List of argument contents
+meta_info <- list(
+  dur = list(
+    title = "Word duration", 
+    xlab_name = "duration (ms)"),
+  f0 = list(
+    title = "F0 excursion", 
+    xlab_name = "F0 (log)"),
+  lips = list(
+    title = "Lip aperture", 
+    xlab_name = "lip distance (mm)"),
+  tbo = list(
+    title = "Tongue body displacement", 
+    xlab_name = "vert. tongue body (mm)"),
+  head = list(
+    title = "Head velocity", 
+    xlab_name = "head velocity (log)")
+)
+
+# Create function to plot
+plot_pdd_subset <- function(posterior_df, param_name, dyad_val, vowel_val = NA) {
+  # Data prep
+  df_sub <- posterior_df %>% 
+    filter(effect == "B_diff_abs_change", 
+           param == param_name,
+           dyad == dyad_val,
+           (is.na(vowel) & is.na(vowel_val)) | vowel == vowel_val,
+           evid == "converg")
+  xlim = xlims_pdd_list[[param_name]]
+  xlab_name <- meta_info[[param_name]]$xlab_name
+  
+  # Get posterior probability to add to plot
+  prob_val <- betas_hypothesis_results_df %>%
+    filter(param == param_name,
+           dyad == dyad_val,
+           (is.na(vowel) & is.na(vowel_val)) | vowel == vowel_val) %>%
+    pull(prob_converg) %>%
+    first()
+  prob_label <- paste0(sprintf("$\\textit{P}(\\textit{β}$<0) = %.2f", prob_val), " ")
+
+  # Plot
+  ggplot(df_sub, aes(x = estimate)) +
+    # What to plot
+    stat_halfeye(.width = 0.95, point_interval = "mean_qi", fill = grey) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    annotate(
+      "text",
+      x = 0,
+      y = 0.97,
+      label = as.character(TeX(prob_label)),
+      parse = TRUE,
+      hjust = 1,
+      size = 3,
+      family = "Charis SIL"
+    ) +
+    # Axes
+    labs(
+      title = NULL,
+      x = xlab_name,
+      y = "density"
+    ) +
+    coord_cartesian(xlim = xlim) +
+    # Appearance
+    theme_classic() +
+    theme(axis.text.y = element_blank(),
+          axis.ticks.y = element_blank())
+}
+
+# Loop through all parameters and dyads
+pdd_plots <- list()
+
+for (param_name in unique(posterior_df$param)) {
+  df_param <- posterior_df %>% filter(param == param_name, evid == "converg")
+  
+  if ("vowel" %in% colnames(df_param) && any(!is.na(df_param$vowel))) {
+    combos <- df_param %>% distinct(dyad, vowel)
+  } else {
+    combos <- df_param %>% distinct(dyad) %>% mutate(vowel = NA)
+  }
+  
+  for (i in seq_len(nrow(combos))) {
+    dyad_val <- combos$dyad[i]
+    vowel_val <- combos$vowel[i]
+    
+    plot_id <- paste(param_name, dyad_val,
+                     if (!is.na(vowel_val)) vowel_val else "NA", sep = "_")
+    
+    pdd_plots[[plot_id]] <- plot_pdd_subset(
+      posterior_df, param_name, dyad_val, vowel_val
+    )
+  }
+}
+
+# Inspect exemplary
+pdd_plots[["head_15_NA"]]
+pdd_plots[["lips_13_i"]]
+```
+
+## Layout & save
+
+```{r}
+cmpdd_list <- list()
+
+# Layout
+for (param_name in params) {
+  
+  # Get all plots for this param
+  cm_plots_for_param <- cm_plots[startsWith(names(cm_plots), paste0(param_name, "_"))]
+  pdd_plots_for_param <- pdd_plots[startsWith(names(pdd_plots), paste0(param_name, "_"))]
+  
+  # Create keys (dyad identifiers)
+  keys_cm <- sub(paste0(param_name, "_"), "", names(cm_plots_for_param))
+  keys_pdd <- sub(paste0(param_name, "_"), "", names(pdd_plots_for_param))
+  keys <- unique(c(keys_cm, keys_pdd))
+  
+  # Combine plots that belong together with titles
+  combined_plots <- list()
+  for (key in keys) {
+    
+    cm_plot <- cm_plots[[paste(param_name, key, sep = "_")]]
+    pdd_plot <- pdd_plots[[paste(param_name, key, sep = "_")]]
+    
+    # Extract dyad number and optional vowel from key
+    key_parts <- strsplit(key, "_")[[1]]
+    this_dyad <- key_parts[1]
+    this_vowel <- ifelse(length(key_parts) > 1, key_parts[2], "")
+
+    # Construct title
+    if (param_name == "lips" & this_vowel != "") {
+      title_label <- paste0("Dyad ", this_dyad, " - /", this_vowel, "/")
+    } else {
+      title_label <- paste0("Dyad ", this_dyad)
+    }
+
+    # Create a small dummy title plot
+    title_plot <- ggplot() +
+      annotate("text", x = 0.5, y = 0.5, label = title_label,
+               size = 4, fontface = "bold") +
+      theme_void()
+    
+    # Stack title above the dyad plots
+    combined <- title_plot / (cm_plot + pdd_plot + plot_layout(ncol = 2, widths = c(1, 2))) +
+                plot_layout(heights = c(0.15, 1))
+    
+    combined_plots[[key]] <- combined
+  }
+  
+  # Now combine all dyad combos in a grid with 2 dyads per row
+  final_layout <- wrap_plots(combined_plots, ncol = 3, guides = "collect") &
+                  theme(legend.position = "bottom")
+  
+  cmpdd_list[[param_name]] <- final_layout
+  
+  # Compute height dynamically
+  n_dyads <- converg_dyads %>% 
+    filter(param == param_name) %>% 
+    distinct(dyad) %>% 
+    nrow()
+  n_rows <- ceiling(n_dyads / 3)
+  plot_height <- 1 + n_rows * 1.75
+  
+  # Save
+  ggsave(file.path(folder_plots, paste0("cmpdd_", param_name, ".png")), 
+         cmpdd_list[[param_name]], 
+         width = 10, height = plot_height)
+}
+
+# Inspect exemplary
+cmpdd_list[["dur"]]
+```
+
+# 4) Pseudo-dyad modelling
+
+We want to find out if the effect of convergence that we see in some dyads and parameters is actually due to the speakers converging *towards their specific interlocutor* or if it is a general task effect of talking to anyone in a dialogue. Therefore, we model data of pseudo-dyads who did not actually converse, and compare if we find a similar effect here, which would mean that it is a task-effect instead of interlocutor-specific accommodation. We do this only for those dyad x parameter combinations where we found convergence in the previous step.
+
+## Create pseudo pairings
+
+Currently, we have 30 speakers and each speaker talks to 1 interlocutor (real data). This means that each speaker has 28 possible interlocutor pairings for pseudo-dyads, that they did not actually converse with. We calculated convergence on a dyad level (not speaker-level), which means that for 1 real dyad that converged, we have 56 pseudo-dyads to compare it to.
+
+In this step, we create a data frame listing all pseudo dyad pairings.
+
+```{r}
+# Generate all possible pairs of speakers (n = 435)
+speaker_ids <- unique(data_ldmk$speaker_id)
+all_pairs <- t(combn(speaker_ids, 2))
+
+# Keep only pseudo-dyads (n = 420)
+get_dyad <- function(speaker_id) substr(speaker_id, 1, 2)
+all_dyads <- all_pairs[get_dyad(all_pairs[,1]) != get_dyad(all_pairs[,2]), ]
+
+# Convert to data frame with pseudo-dyad names based on speaker names
+pseudo_dyads_df <- data.frame(
+  speaker1 = all_dyads[,1],
+  speaker2 = all_dyads[,2],
+  pseudo_dyad = paste(all_dyads[,1], all_dyads[,2], sep = "-"),
+  stringsAsFactors = FALSE
+)
+
+# Add columns to assign the two real dyads that this pseudo dyad can be compared to
+pseudo_dyads_df <- pseudo_dyads_df %>% 
+  mutate(
+    comp_dyad1 = substr(speaker1, 1, 2),
+    comp_dyad2 = substr(speaker2, 1, 2))
+
+# Check if each speaker occurs 28 times & each real dyad has 56 pseudo dyads to compare it to
+all(
+  pseudo_dyads_df %>%
+    pivot_longer(c(speaker1, speaker2), names_to = "position", values_to = "speaker") %>%
+    count(speaker) %>%
+    pull(n) == 28
+)
+all(
+pseudo_dyads_df %>%
+    pivot_longer(c(comp_dyad1, comp_dyad2), names_to = "position", values_to = "comp_dyad") %>%
+    count(comp_dyad) %>%
+    pull(n) == 56
+)
+```
+
+We combine this information with the data_ldmk data frame.
+
+```{r}
+# Data for speaker1 in pseudo-dyads
+data_ldmk_pseudo1 <- pseudo_dyads_df %>%
+  select(pseudo_dyad, comp_dyad1, comp_dyad2, speaker_id = speaker1) %>%
+  left_join(data_ldmk, by = "speaker_id", relationship = "many-to-many")
+
+# Data for speaker2 in pseudo-dyads
+data_ldmk_pseudo2 <- pseudo_dyads_df %>%
+  select(pseudo_dyad, comp_dyad1, comp_dyad2, speaker_id = speaker2) %>%
+  left_join(data_ldmk, by = "speaker_id", relationship = "many-to-many")
+
+# Combine both
+data_ldmk_pseudo <- bind_rows(data_ldmk_pseudo1, data_ldmk_pseudo2)
+
+# Factorise
+data_ldmk_pseudo <- data_ldmk_pseudo %>%
+  mutate(pseudo_dyad = factor(pseudo_dyad),
+         # We need a new column instead of speaker because now, also A and A / B and B are paired
+         speaker_X = str_extract(pseudo_dyad, "^[^\\-]+"),
+         speaker_role = factor(if_else(speaker_id == speaker_X, "X", "Y"))
+  ) %>%
+  select(-speaker_X)
+
+# Inspect
+sample_n(data_ldmk_pseudo, 10)
+str(data_ldmk_pseudo)
+nrow(data_ldmk_pseudo) / nrow(data_ldmk) # 28
+```
+
+We don't need to model the entire 420 pseudo dyads for each parameter, but only those that are compared to dyads which actually show convergence in the respective parameter. So we create one list per parameter with only relevant pseudo dyads, to filter the data frame later on.
+
+```{r}
+# First, get lists of relevant (i.e. converging) real dyads per parameter
+get_relev_real_dyads <- function(param_val, vowel_val = NA) {
+  # for parameters without vowel differentiation
+  if (is.na(vowel_val)) {
+    betas_hypothesis_results_df %>% 
+      filter(param == param_val, evid == "converg", is.na(vowel)) %>% 
+      pull(dyad)
+    # for lips with vowel differentiation
+  } else {
+    betas_hypothesis_results_df %>% 
+      filter(param == param_val, evid == "converg", vowel == vowel_val) %>% 
+      pull(dyad)
+  }
+}
+
+relevant_real_dyads_dur <- get_relev_real_dyads("dur")
+relevant_real_dyads_f0 <- get_relev_real_dyads("f0")
+relevant_real_dyads_lips_a <- get_relev_real_dyads("lips", "a")
+relevant_real_dyads_lips_i <- get_relev_real_dyads("lips", "i")
+relevant_real_dyads_tbo <- get_relev_real_dyads("tbo")
+relevant_real_dyads_head <- get_relev_real_dyads("head")
+
+# From there, get relevant pseudo dyads for each parameter
+get_relev_pseudo_dyads <- function(relevant_real_dyads) {
+  data_ldmk_pseudo %>%
+    filter(comp_dyad1 %in% relevant_real_dyads |
+             comp_dyad2 %in% relevant_real_dyads) %>% 
+    pull(pseudo_dyad) %>% 
+    unique()
+}
+
+relevant_pseudo_dyads_dur <- get_relev_pseudo_dyads(relevant_real_dyads_dur)
+relevant_pseudo_dyads_f0 <- get_relev_pseudo_dyads(relevant_real_dyads_f0)
+relevant_pseudo_dyads_lips_a <- get_relev_pseudo_dyads(relevant_real_dyads_lips_a)
+relevant_pseudo_dyads_lips_i <- get_relev_pseudo_dyads(relevant_real_dyads_lips_i)
+relevant_pseudo_dyads_tbo <- get_relev_pseudo_dyads(relevant_real_dyads_tbo)
+relevant_pseudo_dyads_head <- get_relev_pseudo_dyads(relevant_real_dyads_head)
+
+# For lips, where we have two vowels, we need an extra step
+relevant_pseudo_dyads_lips <- list(
+  a = relevant_pseudo_dyads_lips_a,
+  i = relevant_pseudo_dyads_lips_i
+)
+```
+
+## Fit models
+
+We fit models with exactly the same structure as for the real dyads:
+feature ~ speaker_role * mode
+
+Per feature, models are saved as a list with one model per dyad.
+Once all models are fitted and saved, it can be defined if they should be re-run or loaded.
+
+```{r}
+# Select if models should be run (= TRUE) or loaded (= FALSE)
+# Note that models will need to be run once when first running the script
+fit_models = TRUE
+
+# Define model function
+fit_brm_pseudo_models <- function(param, relevant_pseudo_dyads) {
+  models <- list()
+  param_short <- strsplit(param, "_")[[1]][1]
+  
+  # Depending on parameter, either run per vowel or just once 
+  if (param_short == "lips") { 
+    vowels <- c("a", "i") 
+  } else { 
+    vowels <- "both" 
+    relevant_pseudo_dyads <- list(both = relevant_pseudo_dyads) }
+  
+  for (this_vow in vowels) { 
+    dyads_for_this_vow <- relevant_pseudo_dyads[[this_vow]] 
+    
+    for (this_dyad in dyads_for_this_vow) { 
+      if (param_short == "lips") { 
+        data <- data_ldmk_pseudo %>% filter(pseudo_dyad == this_dyad, city_vow == this_vow) 
+        suffix <- paste0("_", this_vow) 
+        these_priors <- priors[["lips"]][[this_vow]] 
+      } else { 
+        data <- data_ldmk_pseudo %>% filter(pseudo_dyad == this_dyad) 
+        suffix = "" 
+        these_priors <- priors[[param_short]] 
+      }
+      
+      # Set family based on parameter
+      if (param_short %in% c("f0", "head")) {
+        this_family = lognormal()
+      } else {
+        this_family = gaussian()
+      }
+
+      model_name <- paste0("mdl_", param_short, suffix, "_", this_dyad)
+
+      formula <- as.formula(str_c(
+        param,
+        "~ speaker_role + mode + speaker_role * mode + ",
+
+        # Random intercept for each level of city, random slope of mode for each city, plus an estimated correlation between intercepts and slopes
+        "(1 + mode | city)"
+      ))
+      
+      models[[model_name]] <- brm(
+        formula,
+        data = data,
+        family = this_family,
+        prior = these_priors,
+        
+        seed = 42,
+        chains = 4,
+        control = list(adapt_delta = 0.999, max_treedepth = 10),
+        iter = 4500, warmup = 1500 # half of orig model to increase computation speed
+      )
+    }
+  }
+  return(models)
+}
+
+# Run for each of the 5 parameters per pseudo dyad
+if (fit_models == TRUE) {
+  mdls_pseudo_dur <- fit_brm_pseudo_models("dur_ldmk", relevant_pseudo_dyads_dur)
+  save(list = "mdls_pseudo_dur", file = file.path(folder_models, "pseudo_dyads/mdls_pseudo_dur.RData"))
+} else {
+  load(file.path(folder_models, "pseudo_dyads/mdls_pseudo_dur.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_pseudo_f0 <- fit_brm_pseudo_models("f0_ldmk", relevant_pseudo_dyads_f0)
+  save(list = "mdls_pseudo_f0", file = file.path(folder_models, "pseudo_dyads/mdls_pseudo_f0.RData"))
+} else {
+  load(file.path(folder_models, "pseudo_dyads/mdls_pseudo_f0.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_pseudo_lips <- fit_brm_pseudo_models("lips_ldmk", relevant_pseudo_dyads_lips)
+  save(list = "mdls_pseudo_lips", file = file.path(folder_models, "pseudo_dyads/mdls_pseudo_lips.RData"))
+} else {
+  load(file.path(folder_models, "pseudo_dyads/mdls_pseudo_lips.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_pseudo_tbo <- fit_brm_pseudo_models("tbo_ldmk", relevant_pseudo_dyads_tbo)
+  save(list = "mdls_pseudo_tbo", file = file.path(folder_models, "pseudo_dyads/mdls_pseudo_tbo.RData"))
+} else {
+  load(file.path(folder_models, "pseudo_dyads/mdls_pseudo_tbo.RData"))
+}
+if (fit_models == TRUE) {
+  mdls_pseudo_head <- fit_brm_pseudo_models("head_ldmk", relevant_pseudo_dyads_head)
+  save(list = "mdls_pseudo_head", file = file.path(folder_models, "pseudo_dyads/mdls_pseudo_head.RData"))
+} else {
+  load(file.path(folder_models, "pseudo_dyads/mdls_pseudo_head.RData"))
+}
+```
+
+## Inspect
+
+Speaker X, solo: Intercept
+Speaker Y, solo: Intercept + speaker_roleY
+Speaker X, dialogue: Intercept + modedialogue
+Speaker Y, dialogue: Intercept + speaker_roleY + modedialogue + speaker_roleY:modedialogue
+
+```{r}
+# Inspect names
+names(mdls_pseudo_dur)
+names(mdls_pseudo_f0)
+names(mdls_pseudo_lips)
+names(mdls_pseudo_tbo)
+names(mdls_pseudo_head)
+
+# Inspect exemplary summaries
+summary(mdls_pseudo_dur[["mdl_dur_09B-14A"]])
+summary(mdls_pseudo_f0[["mdl_f0_02A-04A"]])
+summary(mdls_pseudo_lips[["mdl_lips_i_05B-09B"]])
+summary(mdls_pseudo_tbo[["mdl_tbo_11B-14B"]])
+summary(mdls_pseudo_head[["mdl_head_01A-09B"]])
+```
+
+```{r}
+# Get list of model lists
+list_mdls_pseudo <- list(
+  dur = mdls_pseudo_dur,
+  f0 = mdls_pseudo_f0,
+  lips = mdls_pseudo_lips,
+  tbo = mdls_pseudo_tbo,
+  head = mdls_pseudo_head
+  )
+```
+
+Check divergent transitions. (There are some.)
+
+```{r}
+# Run function as defined above
+lapply(list_mdls_pseudo, check_divergences)
+```
+
+Check if any Rhats (rounded to two decimals) are above 1.00. (None.)
+
+```{r}
+# Run function as defined above
+lapply(list_mdls_pseudo, check_rhat)
+```
+
+Check if any bulk and tail effect size (ESS) are below 100. (None.)
+
+```{r}
+# Run function as defined above
+lapply(list_mdls_pseudo, check_ess)
+```
+
+## Extract results
+
+Analogously to the models of the models of the real dyads before, we extract results for the models of the pseudo dyads (but no conditional means this time, only posterior distributions & hypothesis tests).
+
+First, some extractions for the level of the pseudo-dyad, then for the group of pooled pseudo dyads.
+
+### Extract posterior distributions
+
+```{r}
+# Define function to get posterior draws
+extract_pseudo_posteriors <- function(mdl, mdl_name) {
+  draws <- as_draws_df(mdl) %>% 
+    mutate(model = mdl_name,
+           param = sub("^mdl_(.*?)_.*$", "\\1", mdl_name),
+           dyad = sub("^mdl_.*?_[ai]?_?(.*)$", "\\1", mdl_name))
+  
+  # If vowel is in model name (for lips)
+  if (grepl("^mdl_lips_[ai]_[0-9A-Z]+-[0-9A-Z]+$", mdl_name)) {
+    draws$vowel <- sub("^mdl_\\w+?_([ai])_[0-9A-Z]+-[0-9A-Z]+$", "\\1", mdl_name)
+  } else {
+    draws$vowel <- NA
+  }
+
+  return(draws)
+}
+
+# Run for all lists and models
+posterior_pseudo_df_wide <- bind_rows(
+  unlist(lapply(list_mdls_pseudo, function(model_list) {
+    lapply(names(model_list), function(nm) {
+      extract_pseudo_posteriors(model_list[[nm]], mdl_name = nm)
+    })
+  }), recursive = FALSE)
+)
+
+# # Workaround because R fails to do this for the entire list...
+#
+# Helper function
+# process_model_list <- function(model_list, list_name) {
+#   df <- bind_rows(lapply(names(model_list), function(nm) {
+#     extract_pseudo_posteriors(model_list[[nm]], mdl_name = nm)
+#   }))
+#   
+#   # Save one file per model list
+#   out_path <- file.path(folder_tables, paste0("posterior_draws_wide_", list_name, ".csv"))
+#   write_csv(df, out_path)
+#   
+#   return(df)
+# }
+# 
+# # Run for all flat model lists
+# posterior_pseudo_df_wide_dur <- process_model_list(mdls_pseudo_dur, "dur")
+# posterior_pseudo_df_wide_f0 <- process_model_list(mdls_pseudo_f0, "f0")
+# posterior_pseudo_df_wide_lips <- process_model_list(mdls_pseudo_lips, "lips")
+# posterior_pseudo_df_wide_tbo <- process_model_list(mdls_pseudo_tbo, "tbo")
+# posterior_pseudo_df_wide_head <- process_model_list(mdls_pseudo_head, "head")
+# 
+# # Combine into one df
+# posterior_pseudo_df_wide <- bind_rows(
+#   posterior_pseudo_df_wide_dur,
+#   posterior_pseudo_df_wide_f0,
+#   posterior_pseudo_df_wide_lips,
+#   posterior_pseudo_df_wide_tbo,
+#   posterior_pseudo_df_wide_head
+# )
+
+# Save & load to reduce memory load in R
+write_csv(posterior_pseudo_df_wide, file.path(folder_tables, "posterior_draws_pseudo_wide.csv"))
+posterior_pseudo_df_wide <- read_csv(file.path(folder_tables, "posterior_draws_pseudo_wide.csv"))
+
+# Compute speaker differences and absolute change
+# Note that the second speaker is called Y here in the pseudo df, even though they are called B in the original (same thing though)
+posterior_pseudo_df_wide <- posterior_pseudo_df_wide %>% 
+  mutate(
+    Y_solo = b_speaker_roleY,
+    Y_dialogue = b_speaker_roleY + `b_speaker_roleY:modedialogue`,
+    Y_solo_abs = abs(Y_solo),
+    Y_dialogue_abs = abs(Y_dialogue),
+    Y_diff_abs_change = Y_dialogue_abs - Y_solo_abs
+  ) %>% 
+  select(.draw, dyad, param, vowel, 
+         Y_solo,
+         Y_dialogue,
+         Y_solo_abs,
+         Y_dialogue_abs,
+         Y_diff_abs_change)
+
+# Get into long format
+posterior_pseudo_df <- posterior_pseudo_df_wide %>% 
+  pivot_longer(
+    cols = c(starts_with("Y_")),
+    names_to = "effect",
+    values_to = "estimate"
+  ) %>% 
+  mutate(effect = factor(effect, levels = c(
+    "Y_solo",
+    "Y_dialogue",
+    "Y_solo_abs", 
+    "Y_dialogue_abs",
+    "Y_diff_abs_change"
+  )))
+
+str(posterior_pseudo_df)
+rm(posterior_pseudo_df_wide)
+```
+
+### Prepare posterior difference distributions
+
+Note that we use the full posterior draws for the real converging dyads, but only 1000 draws per pseudo dyad, to decrease computational load.
+
+Now, some data wrangling.
+
+```{r}
+# Add info on significance to real-dyad df
+if (!"evid" %in% names(posterior_df)) {
+  posterior_df <- posterior_df %>%
+    left_join(betas_hypothesis_results_df %>% select(dyad, param, vowel, evid),
+              by = c("dyad", "param", "vowel"))
+} else {
+  posterior_df <- posterior_df
+}
+
+set.seed(42)
+# Filter & reduce pseudo df before using it in the function
+comp_posterior_pseudo_df <- posterior_pseudo_df %>%
+  # Filter to relevant effect, rename to match other df
+  filter(effect == "Y_diff_abs_change") %>%
+  mutate(effect = "B_diff_abs_change") %>%
+  # Reduce draws from 18.000 to 1000 per model
+  {
+    if ("vowel" %in% names(.) && any(!is.na(.$vowel))) {
+      group_by(., dyad, param, vowel, effect)
+    } else {
+      group_by(., dyad, param, effect)
+    }
+  } %>%
+  slice_sample(n = 1000) %>%
+  ungroup()
+```
+
+The two data frames for real and pseudo dyads are matched (each real dyad is assigned all possible pseudo dyads), providing us with a new data frame to work with.
+
+```{r}
+# Data wrangling & plotting
+prep_pdd_realpseudo <- function(p) {
+  
+  # Get list of converging real dyads for given parameter
+  if (p == "lips") {
+    converg_dyads <- posterior_df %>%
+      filter(param == p, evid == "converg") %>%
+      distinct(dyad, vowel)
+  } else {
+    converg_dyads <- posterior_df %>%
+      filter(param == p, evid == "converg") %>%
+      distinct(dyad)
+  }
+
+  # Prep real data by filtering & adding group label
+  real_df <- posterior_df %>%
+    filter(param == p,
+           effect == "B_diff_abs_change",
+           dyad %in% converg_dyads$dyad) %>%
+    {
+      if (p == "lips") {
+        filter(., evid == "converg")
+      } else {
+        .
+      }
+    } %>%
+    mutate(original_pseudo_dyad = NA_character_,
+           group = "real")
+  
+  # Prep pseudo data - assign to corresponding real dyads
+  pseudo_list <- if (p == "lips") {
+    map_df(seq_len(nrow(converg_dyads)), function(i) {
+      real_dyad <- converg_dyads$dyad[i]
+      real_vowel <- converg_dyads$vowel[i]
+      pattern_single <- paste0(real_dyad, "[AB]")
+
+      comp_posterior_pseudo_df %>%
+        filter(param == p,
+               vowel == real_vowel,
+               str_detect(dyad, pattern_single)) %>%
+        mutate(
+          original_pseudo_dyad = dyad,
+          dyad = real_dyad,
+          vowel = real_vowel,
+          group = "pseudo"
+        )
+    })
+  } else {
+    map_df(converg_dyads$dyad, function(real_dyad) {
+      pattern_single <- paste0(real_dyad, "[AB]")
+
+      comp_posterior_pseudo_df %>%
+        filter(param == p,
+               str_detect(dyad, pattern_single)) %>%
+        mutate(
+          original_pseudo_dyad = dyad,
+          dyad = real_dyad,
+          group = "pseudo"
+        )
+    })
+  }
+
+  # Combine dfs
+  bind_rows(real_df, pseudo_list) %>% 
+    mutate(group = factor(group, levels = c("real", "pseudo")))
+}
+
+all_params <- unique(posterior_df$param)
+
+# Run function for all parameters
+pdd_realpseudo_data <- setNames(lapply(all_params, prep_pdd_realpseudo), all_params)
+
+# Inspect df
+sample_n(pdd_realpseudo_data[["tbo"]], 10)
+sample_n(pdd_realpseudo_data[["lips"]], 10)
+pdd_realpseudo_data[["tbo"]] %>% distinct(dyad) # 02 14
+pdd_realpseudo_data[["lips"]] %>% distinct(dyad, vowel) # a: 04, i: 04, 07, 09, 12, 13
+pdd_realpseudo_data[["tbo"]] %>%
+  filter(group == "pseudo") %>%
+  count(dyad, name = "n_pseudo_dyads") # 56000 pseudo draws per real dyad
+pdd_realpseudo_data[["lips"]] %>%
+  filter(group == "pseudo") %>%
+  group_by(vowel) %>% 
+  count(dyad, name = "n_pseudo_dyads") # 56000 pseudo draws per real dyad
+pdd_realpseudo_data[["tbo"]] %>%
+  filter(group == "pseudo") %>%
+  distinct(dyad, original_pseudo_dyad) %>%
+  count(dyad, name = "n_pseudo_dyads") # We have 56 distinct pseudo dyads
+pdd_realpseudo_data[["lips"]] %>%
+  filter(group == "pseudo") %>%
+  group_by(vowel) %>% 
+  distinct(dyad, original_pseudo_dyad) %>%
+  count(dyad, name = "n_pseudo_dyads") # We have 56 distinct pseudo dyads
+```
+
+### Hypothesis test of convergence for pooled pseudo group
+
+We want to find out if the pooled group of pseudo dyads shows robust convergence behaviour. We thus run a hypothesis test. But because we want to pool dyads here, we cannot run the hypothesis test based on the brms function which refers to the models, where we have one model per pseudo dyad. Instead, we take the posterior draws from the pooled group of pseudo dyads, and resample to the same number of draws that are present in one dyad (18000), and run the hypothesis test manually: The mean of the number of draws that are below 0.
+
+First, some data wrangling to prepare the data frame.
+
+```{r}
+# Function to create df with resampled pooled posteriors for the pseudo dyads
+resample_pseudo_distr <- function(df, dyad, param, seed = 42) {
+  set.seed(seed)
+
+  n_real <- df %>% 
+    filter(dyad == !!dyad, param == !!param, group == "real") %>% 
+    nrow()
+  
+  pseudo_draws <- df %>% 
+    filter(dyad == !!dyad, param == !!param, group == "pseudo")
+  
+  if (nrow(pseudo_draws) == 0 || n_real == 0) return(NULL)
+  
+  pseudo_draws %>% 
+    slice_sample(n = min(n_real, nrow(pseudo_draws)))
+}
+
+# Loop over all params and dyads
+pdd_realpseudo_data_pooled <- map_dfr(names(pdd_realpseudo_data), function(param) {
+  df_param <- pdd_realpseudo_data[[param]]
+  dyads <- unique(df_param$dyad)
+  
+  map_dfr(dyads, ~ resample_pseudo_distr(df_param, .x, param))
+})
+
+# Plausibility check -- they look good
+pdd_realpseudo_data_pooled %>% 
+  ggplot(aes(x = estimate)) +
+  geom_density() +
+  facet_wrap(param ~ dyad, scales = "free")
+```
+
+Now let's test the hypothesis.
+
+```{r}
+# Manual hypothesis function
+test_hypothesis_pseudo_pooled <- function(df, param_name) {
+  df %>%
+    filter(param == param_name) %>%
+    # Group by dyad (i.e. original real dyad) vowel (if vowel is NA, it will still work)
+    group_by(dyad, vowel) %>%
+    summarise(
+      est = mean(estimate, na.rm = TRUE),
+      ci_low = quantile(estimate, 0.025, na.rm = TRUE),
+      ci_high = quantile(estimate, 0.975, na.rm = TRUE),
+      prob_converg = mean(estimate < 0, na.rm = TRUE),
+      prob_diverg = mean(estimate > 0, na.rm = TRUE)
+    ) %>%
+    ungroup() %>%
+    mutate(
+      param = param_name,
+      star_converg = case_when(
+        prob_converg > 0.9 & prob_converg < 0.95 ~ ".",
+        prob_converg > 0.95 ~ "*",
+        prob_converg > 0.99 ~ "**",
+        prob_converg > 0.999 ~ "***",
+        TRUE ~ ""),
+      star_diverg = case_when(
+        prob_diverg > 0.9 & prob_diverg < 0.95 ~ ".",
+        prob_diverg > 0.95 ~ "*",
+        prob_diverg > 0.99 ~ "**",
+        prob_diverg > 0.999 ~ "***",
+        TRUE ~ ""
+      ),
+      evid = case_when(
+        prob_converg > 0.95 ~ "converg",
+        prob_diverg > 0.95 ~ "diverg",
+        TRUE ~ "none"
+      )
+    ) %>%
+    # Reorder columns for clarity
+    select(param, vowel, dyad, prob_converg, prob_diverg, star_converg, star_diverg, evid)
+}
+
+# Run for all models
+hypothesis_results_pseudo_pooled_df <- bind_rows(
+  lapply(unique(pdd_realpseudo_data_pooled$param), function(p) {
+    test_hypothesis_pseudo_pooled(pdd_realpseudo_data_pooled, param_name = p)
+  })
+)
+
+# Add point estimates of differences
+betas_hypothesis_results_pseudo_pooled_df <- hypothesis_results_pseudo_pooled_df %>%
+  left_join(posterior_pseudo_summary_df, by = c("param", "vowel", "dyad")) %>%
+  select(param, vowel, dyad, beta_hat_solo, beta_hat_dialogue, beta_hat_ds, beta_ds_lci, beta_ds_hci, prob_converg, prob_diverg, star_converg, star_diverg, evid)
+```
+
+### Save / Load dfs (pooled data)
+
+```{r}
+write_csv(betas_hypothesis_results_pseudo_pooled_df, file.path(folder_tables, "betas_hypothesis_results_pooled_pseudo.csv"))
+write_csv(bind_rows(pdd_realpseudo_data, .id = "param"), file.path(folder_tables, "pdd_real_pooled_pseudo.csv"))
+```
+
+If the section above is not run, load dfs.
+
+```{r}
+betas_hypothesis_results_pseudo_pooled_df <- read_csv(file.path(folder_tables, "betas_hypothesis_results_pooled_pseudo.csv"))
+pdd_realpseudo_data <- read_csv(file.path(folder_tables, "pdd_real_pooled_pseudo.csv")) %>% 
+  split(.$param)
+```
+
+In any case, turn some columns into factors.
+
+```{r}
+# Run function (as defined above)
+betas_hypothesis_results_pseudo_pooled_df <- factorise(betas_hypothesis_results_pseudo_pooled_df)
+```
+
+# 5) Plot pseudo-dyad modelling results
+
+We prepare the comparison of real and pseudo dyads. For this, we examine real converging dyads per parameter (and, if applicable, vowel) and the pseudo dyads that are assigned to them (56 per real dyad, pooled). We do this by computing the posterior distributions of the (absolute) difference between speakers in the dialogue vs. solo condition for both groups of dyads.
+
+We create plots per dyad for the posterior distributions for convergence for the two real and pseudo groups, including posterior probabilities of convergence.
+
+Note that the creation of individual plots per dyad (and if necessary vowel) to then create layouts may seem overly complicated, but this is done because it works with the probability annotation labels.
+
+## Plot
+
+```{r}
+# Prepare by getting x-axis limits 
+get_xlims_realpseudo_pdd <- function(y_param) {
+  data <- pdd_realpseudo_data[[y_param]]
+  max_val <- max(data$estimate, na.rm = TRUE)
+  c(-max_val, max_val)
+}
+xlims_realpseudo_pdd_list <- setNames(lapply(params, get_xlims_realpseudo_pdd), params)
+
+# Create function to plot
+plot_pdd_realpseudo_dyad <- function(param_name, dyad_val, vowel_val = NA) {
+  
+  # Go through each parameter and dyad, vowel for lips
+  df <- pdd_realpseudo_data[[param_name]] %>%
+    filter(dyad == dyad_val)
+  if (!is.na(vowel_val)) {
+    df <- df %>% filter(vowel == vowel_val)
+  }  
+  
+  # Data prep
+  xlab_name <- meta_info[[param_name]]$xlab_name
+  xlim = xlims_realpseudo_pdd_list[[param_name]]
+
+  # Get posterior probabilities for real dyad and pooled pseudo dyads to add to plot
+  prob_pseudo_val <- betas_hypothesis_results_pseudo_pooled_df %>% 
+    filter(param == param_name,
+           dyad == dyad_val,
+           (is.na(vowel) & is.na(vowel_val)) | vowel == vowel_val) %>% 
+    pull(prob_converg)
+  prob_real_val <- betas_hypothesis_results_df %>%
+    filter(param == param_name,
+           dyad == dyad_val,
+           (is.na(vowel) & is.na(vowel_val)) | vowel == vowel_val) %>%
+    pull(prob_converg)
+  prob_real_label <- paste0(sprintf("$\\textit{P}(\\textit{β}$ < 0) = %.2f", prob_real_val), " ")
+  prob_pseudo_label <- paste0(" ", sprintf("$\\textit{P}(\\textit{β}$ < 0) = %.2f", prob_pseudo_val))
+
+  # Plot
+  ggplot(df, aes(x = estimate, fill = group, colour = group)) +
+    # What to plot
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    stat_slab( # Slab fill, without summary (alpha)
+      alpha = 0.4,
+      slab_color = NA
+    ) +
+    stat_slab( # Slab outline (no alpha)
+      slab_fill = NA,
+      slab_linewidth = 0.5
+    ) +
+    stat_pointinterval(
+      data = df %>% filter(group == "real"),
+      aes(x = estimate, color = group),
+      .width = 0.95,
+      point_interval = mean_qi,
+      show_slab = FALSE,
+      point_size = 2,
+      interval_size = 5,
+      position = position_nudge(y = 0.01)
+    ) +
+    stat_pointinterval(
+      data = df %>% filter(group == "pseudo"),
+      aes(x = estimate, color = group),
+      .width = 0.95,
+      point_interval = mean_qi,
+      show_slab = FALSE,
+      point_size = 2,
+      interval_size = 5,
+      position = position_nudge(y = -0.01)
+    ) +
+    annotate(
+      "text",
+      x = 0,
+      y = 0.97,
+      label = as.character(TeX(prob_real_label)),
+      parse = TRUE,
+      hjust = 1,
+      size = 2.5,
+      family = "Charis SIL",
+      colour = colour_realdyad
+    ) +
+    annotate(
+      "text",
+      x = 0,
+      y = 0.97,
+      label = as.character(TeX(prob_pseudo_label)),
+      parse = TRUE,
+      hjust = 0,
+      size = 2.5,
+      family = "Charis SIL",
+      colour = colour_pseudodyad
+    ) +
+    # Faceting
+    {
+      if (param_name == "lips") {
+        facet_wrap(vowel ~ dyad, scales = "free", ncol = 2)
+      } else {
+        facet_wrap(~ dyad, scales = "free", ncol = 2)
+      }
+    } +
+    # Axes
+    labs(title = NULL,
+         x = xlab_name,
+         y = "density") +
+    coord_cartesian(xlim = xlim, ylim = c(-0.01, 1)) +
+    # Appearance
+    scale_fill_manual(name = NULL, values = c("real" = colour_realdyad, "pseudo" = colour_pseudodyad)) +
+    scale_colour_manual(name = NULL, values = c("real" = colour_realdyad, "pseudo" = colour_pseudodyad)) +
+    theme_classic() +
+    theme(legend.position = "none",
+          axis.text.y = element_blank(),
+          axis.ticks.y = element_blank())
+}
+
+# Define arguments
+meta_info <- list(
+  dur = list(
+    xlab_name = "duration (ms)"),
+  f0 = list(
+    xlab_name = "F0 (log)"),
+  lips = list(
+    xlab_name = "lip distance (mm)"),
+  tbo = list(
+    xlab_name = "vert. tongue body (mm)"),
+  head = list(
+    xlab_name = "head velocity (log)")
+)
+
+# Run function for all parameters 
+pdd_realpseudo_plots <- list()
+for (param_name in names(pdd_realpseudo_data)) {
+  df_param <- pdd_realpseudo_data[[param_name]]
+  dyads <- unique(df_param$dyad)
+
+  for (dyad_val in dyads) {
+    df_dyad <- df_param %>% filter(dyad == dyad_val)
+    
+    if ("vowel" %in% colnames(df_dyad)) {
+      vowels <- unique(df_dyad$vowel)
+      for (vowel_val in vowels) {
+        plot_id <- paste(param_name, dyad_val, vowel_val, sep = "_")
+        pdd_realpseudo_plots[[plot_id]] <- plot_pdd_realpseudo_dyad(param_name, dyad_val, vowel_val)
+      }
+    } else {
+      plot_id <- paste(param_name, dyad_val, sep = "_")
+      pdd_realpseudo_plots[[plot_id]] <- plot_pdd_realpseudo_dyad(param_name, dyad_val)
+    }
+  }
+}
+
+# Inspect exemplary
+names(pdd_realpseudo_plots)
+pdd_realpseudo_plots[["f0_14_NA"]]
+pdd_realpseudo_plots[["lips_13_i"]]
+```
+
+## Layout & save
+
+```{r}
+realpseudo_pdd_list <- list()
+
+for (param_name in params) {
+  # Get all plots for this parameter
+  pdd_plots_per_param <- pdd_realpseudo_plots[startsWith(names(pdd_realpseudo_plots), paste0(param_name, "_"))]
+  
+  # Combine all dyads / dyad/vowels in a grid with 2 plots per row
+  final_layout <- wrap_plots(pdd_plots_per_param, ncol = 3) #+
+  
+  realpseudo_pdd_list[[param_name]] <- final_layout
+  
+  # Automatic height calculation
+  n_rows <- ceiling(length(pdd_plots_per_param) / 3)
+  plot_height <- n_rows * 1.75
+  
+  # Save
+  ggsave(
+    file.path(folder_plots, paste0("pseudo_", param_name, ".png")),
+    final_layout,
+    width = 10,
+    height = plot_height
+  )
+}
+
+# Inspect exemplary
+realpseudo_pdd_list[["dur"]]
+realpseudo_pdd_list[["lips"]]
+```
+
+# 6) Plot multidimensionality
+
+While we only looked at individual parameters so far, we now "zoom out" to investigate patterns across parameters, and to examine dyad-specific strategies / inter-dyad variability. Which parameters are more prone to convergence? Do some dyads converge in more parameters than others?
+
+## Prep
+
+If the section above is not run, load df.
+
+```{r}
+betas_hypothesis_results <- read_csv(file.path(folder_tables, "betas_hypothesis_results.csv"))
+```
+
+In any case, turn some columns into factors.
+
+```{r}
+betas_hypothesis_results <- betas_hypothesis_results %>%
+    # Factorise
+    mutate(
+      dyad = factor(dyad),
+      param = factor(param, levels = c("dur", "f0", "lips", "tbo", "head")),
+      evid = factor(evid, levels = c("converg", "none", "diverg"), labels = c("convergence", "none", "divergence"))
+    ) %>% 
+    # Restructure parameter column so that vowel is included in the name for lips 
+    rename(param_orig = param) %>% 
+    mutate(
+      param = if_else(param_orig == "lips", paste0(param_orig, " /", vowel, "/"), param_orig),
+      param = factor(param, levels = c("dur", "f0", "lips /a/", "lips /i/", "tbo", "head")),
+      param = recode(param,
+                 "dur" = "duration",
+                 "f0" = "F0",
+                 "tbo" = "tongue",
+                 "head" = "head")
+    )
+```
+
+Parameters are sorted based on a two-step procedure: first, the number of dyads that show evidence for convergence in this parameter, second (when this is the same), the sum of all probability values for this parameter across dyads.
+
+```{r}
+# Get order of parameters based on two-step procedure
+param_order <- betas_hypothesis_results %>% 
+  select(param, dyad, prob_converg) %>% 
+  group_by(param) %>%
+  summarise(
+    num_evid = sum(prob_converg >= 0.9, na.rm = TRUE),
+    sum_prob_converg = sum(prob_converg, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(num_evid), desc(sum_prob_converg))
+```
+
+Dyads are sorted based on a two-step procedure: first, the number of parameters in which they robustly converge, second (when this is the same), the sum of all probability values in this dyad across parameters.
+
+```{r}
+# Get order of dyads based on two-step procedure
+dyad_order <- betas_hypothesis_results %>% 
+  select(param, dyad, prob_converg) %>% 
+  group_by(dyad) %>%
+  summarise(
+    num_evid = sum(prob_converg >= 0.9, na.rm = TRUE),
+    sum_prob_converg = sum(prob_converg, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(num_evid), desc(sum_prob_converg))
+```
+
+## Ratios
+
+### Ratio bar plot
+
+We want to know which ratio of dyads showed compelling results (either convergence or divergence), for each parameter. Therefore we create a stacked bar plot with the params on the x-axis.
+
+```{r}
+# Calculate ratio of compelling results (Prob ≥ 0.9 or ≤ 0.1)
+ratio_plot_df <- betas_hypothesis_results %>%
+  group_by(param) %>%
+  summarise(
+    n_all = n(),
+    n_converg = sum(evid == "convergence", na.rm = TRUE),
+    n_diverg = sum(evid == "divergence", na.rm = TRUE),
+    n_none = sum(evid == "none", na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    ratio_converg = n_converg / n_all,
+    ratio_diverg  = n_diverg / n_all,
+    ratio_none    = n_none / n_all,
+    # Order parameters based on ratio of convergence
+    param = factor(param, levels = param[order(-ratio_converg)])
+  )
+
+# Plot
+ratio_stackedbar_plot <- ratio_plot_df %>% 
+  pivot_longer(cols = starts_with("ratio_"),
+               names_to = "evid_type", values_to = "ratio") %>% 
+  mutate(evid_type = factor(evid_type, 
+                            levels = c("ratio_converg", "ratio_none", "ratio_diverg"))) %>% 
+  ggplot(aes(x = param, y = ratio, fill = evid_type)) +
+  # What to plot
+  geom_col(position = position_stack(reverse = TRUE)) +
+  # Axes
+  labs(y = "proportion", x = "parameter", fill = "evidence") +
+  # Appearance
+  scale_fill_manual(labels = c("convergence", "none", "divergence"), 
+                    values = c("ratio_converg" = colour_converg, "ratio_diverg" = colour_diverg, "ratio_none" = colour_none)) +
+  theme_classic()
+```
+
+### Line plot
+
+We create a group-level overview of between-speaker distances per mode (beta_hat_solo and beta_hat_dialogue) for all dyads, with facets per parameter.
+
+```{r}
+# Data wrangling
+lines_plot_df <- betas_hypothesis_results %>%
+  select(param, dyad, beta_hat_solo, beta_hat_dialogue, prob_converg, evid) %>%
+  pivot_longer(
+    cols = c(beta_hat_solo, beta_hat_dialogue),
+    names_to = "mode",
+    values_to = "beta_hat"
+  ) %>%
+  mutate(
+    mode = if_else(mode == "beta_hat_solo", "solo", "dialogue"),
+    mode = factor(mode, levels = c("solo", "dialogue"))
+  )
+
+# Plot
+lines_plot <- lines_plot_df %>% 
+  ggplot(aes(x = mode, y = beta_hat, group = dyad)) +
+  # What to plot
+  geom_hline(yintercept = 0, linewidth = 0.2) +
+  geom_line(aes(colour = evid, linetype = evid), linewidth = 0.5) +
+  geom_point(aes(colour = evid)) +
+  # Faceting
+  facet_wrap(~ param, scales = "free_y", ncol = 3) +
+  # Axes
+  labs(x = "mode", y = "absolute between-speaker distance") +
+  # Appearance
+  scale_colour_manual(values = c("convergence" = colour_converg, "none" = colour_none, "divergence" = colour_diverg), name = "evidence") +
+  scale_linetype_manual(values = c("convergence" = "solid", "none" = "dashed", "divergence" = "dashed"), name = "evidence") +
+  theme_classic() +
+  theme(legend.position = "bottom")
+```
+
+### Layout & save
+
+```{r}
+combined_ratio_plot <- ratio_stackedbar_plot + lines_plot +
+  plot_layout(ncol = 2, widths = c(1, 1.7)) & 
+  theme(legend.position = "bottom")
+combined_ratio_plot
+
+ggsave(filename = paste0(folder_plots, "ratio.png"), plot = combined_ratio_plot, width = 10, height = 5, dpi = 600)
+```
+
+## Heat maps
+
+We want to create a table-like heat map, showing how many dyads converge in how many parameters. We arrange the dyads vertically and the parameters horizontally. The higher the posterior probability of convergence for the cell, the "hotter" the colour, the higher the probability of divergence, the "colder" the colour.
+
+We create two versions of this plot, one that visualises which parameters are most prone to be accommodated, and another that visualises which dyads show most accommodation behaviour.
+
+### Parameter perspective
+
+First, the plot with an emphasis on parameter-specific behaviour.
+
+```{r}
+# Create df with ordered params
+heatmap_param_df <- betas_hypothesis_results %>% 
+  select(param, dyad, prob_converg, evid) %>%
+  # Order dyads within a parameter
+  group_by(param) %>%
+  arrange(desc(prob_converg), .by_group = TRUE) %>%
+  mutate(pos = row_number()) %>%
+  ungroup() %>% 
+  # Sort params in this df, as determined above
+  mutate(param = factor(param, levels = param_order$param),
+         # Create label text for cells
+         cell_text = case_when(
+           prob_converg >= 0.95 ~ "\u25C9",
+           prob_converg >= 0.9  ~ "\u3007",
+           TRUE ~ ""
+         )
+  )
+str(heatmap_param_df)
+
+# Plot
+heatmap_param_plot <- heatmap_param_df %>% 
+  ggplot(aes(x = param, y = dyad, fill = prob_converg)) +
+  # What to plot
+  geom_tile(color = "white") +
+  scale_fill_viridis(option = "magma", begin = 0.15, end = 0.85, direction = -1) +
+  geom_text(aes(label = cell_text), color = "white", size = 2.5, na.rm = TRUE) +
+  # Axes
+  labs(x = "parameter", y = "dyad", 
+       fill = TeX("$\\textit{P}(\\textit{\\β}<0)$")
+       ) +
+  # Appearance
+  theme_classic() +
+  theme(legend.title = element_text(family = "Charis SIL"))
+```
+
+### Dyad perspective
+
+Now, the plot with an emphasis on dyad-specific behaviour. 
+
+```{r}
+# Create df with ordered params
+heatmap_dyad_df <- betas_hypothesis_results %>% 
+  select(param, dyad, prob_converg, evid) %>%
+  # Order parameters within a dyad
+  group_by(dyad) %>%
+  arrange(desc(prob_converg), .by_group = TRUE) %>%
+  mutate(pos = row_number()) %>%
+  ungroup() %>% 
+  # Sort dyads in this df, as determined above
+  mutate(dyad = factor(dyad, levels = dyad_order$dyad),
+         # Create label text for cells
+         cell_text = case_when(
+           prob_converg >= 0.95 ~ paste0(param, " \u25C9"),
+           prob_converg >= 0.9  ~ paste0(param, " \u3007"),
+           TRUE ~ param
+         )
+  )
+str(heatmap_dyad_df)
+
+# Plot
+heatmap_dyad_plot <- heatmap_dyad_df %>% 
+  ggplot(aes(x = pos, y = dyad, fill = prob_converg)) +
+  # What to plot
+  geom_tile(color = "white") +
+  geom_text(aes(label = cell_text), color = "white", size = 2.5, na.rm = TRUE) +
+  # Axes
+  labs(
+    x = "parameter", 
+    y = "dyad", 
+    fill = NULL
+    ) +
+  # Appearance
+  scale_fill_viridis_c(option = "magma", begin = 0.15, end = 0.85, direction = -1, guide = "none") +
+  theme_classic() +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    legend.title = element_text(family = "Charis SIL")
+  )
+```
+
+### Layout & save
+
+```{r}
+combined_heat_plot <- heatmap_param_plot + heatmap_dyad_plot +
+  plot_layout(ncol = 2, guides = "collect") & 
+  theme(legend.position = "bottom")
+combined_heat_plot
+
+ggsave(filename = paste0(folder_plots, "heat.png"), plot = combined_heat_plot, width = 10, height = 5, dpi = 600)
+```
+
+## Radar charts
+
+We want to visualise all dyads in the 6 parameters as one spider plot / radar chart. Each parameter represents one corner of the hexagon, and there is one hexagonal shape per dyad. The more a dyad converges in this parameter (i.e. the higher the probability of convergence based on hypothesis testing), the closer to 1 is this dyad's line in the respective parameter corner. Respectively, the higher the probability for divergence, the closer to 0. We use the results from hypothesis testing instead of medians of posterior distributions, because these are on different scales for the different parameters.
+
+Let's prepare the data frame.
+
+```{r}
+# Get df into wide format (one row per dyad)
+radar_df_wide <- betas_hypothesis_results %>% 
+  select(param, dyad, prob_converg) %>% 
+  pivot_wider(names_from = param, values_from = prob_converg) %>% 
+  mutate(across(-dyad, as.numeric))
+
+# To use fmsb, the first two rows of the df need to be the max and min values of the plot, then the actual data rows follow
+radar_df <- rbind(
+  rep(1, ncol(radar_df_wide) - 1),
+  rep(0, ncol(radar_df_wide) - 1),
+  radar_df_wide %>% select(-dyad)
+)
+
+# Define colours from viridis magma palette
+colours_15 <- viridis(15, option = "viridis")
+fill_15_group <- grDevices::adjustcolor(colours_15, alpha.f = 0.03)
+fill_15_dyads <- grDevices::adjustcolor(colour_converg, alpha.f = 0.5)
+```
+
+Now plot, using the fmsb package. For each dyad separately to be able to inspect dyad-specific patterns. We order the dyads according to the previous ordering procedure (most to least convergence).
+
+```{r}
+ordered_dyads <- dyad_order$dyad
+
+plot_radar <- function(path) {
+  # Open up png to save plot into
+  png(path, width = 3300, height = 2100, res = 300)
+  
+  par(mfrow = c(3, 5), mar = c(1, 1, 2, 1))
+  
+  r_min <- 0.2
+  r_max <- 1.0
+  upper_val <- 0.9
+  upper_radius <- r_min + (upper_val - 0) * (r_max - r_min) / (1 - 0)
+  lower_val <- 0.1
+  lower_radius <- r_min + (lower_val - 0) * (r_max - r_min) / (1 - 0)
+  n_vars <- ncol(radar_df)
+  angles <- seq(0, 2 * pi, length.out = n_vars + 1)
+  
+  for (dyad_name in ordered_dyads) {
+    
+    row_index <- which(radar_df_wide$dyad == dyad_name) + 2
+    
+    this_df <- radar_df[c(1, 2, row_index), ]
+    
+    radarchart(this_df,
+               axistype = 1,
+               pcol = colour_converg,
+               pfcol = fill_15_dyads,
+               plty = 1,
+               plwd = 2.5,
+               cglcol = "black",
+               cglwd = 0.2,
+               cglty = 1,
+               axislabcol = "black",
+               caxislabels = sprintf("%.2f", seq(0, 1, 0.25)),
+               vlcex = 1.2
+    )
+    
+    # Reference circles
+    lines(upper_radius * sin(angles), upper_radius * cos(angles), col = "black", lwd = 1, lty = 2)
+    lines(lower_radius * sin(angles), lower_radius * cos(angles), col = "black", lwd = 1, lty = 2)
+    lines(1 * sin(angles), 1 * cos(angles), col = "black", lwd = 1)
+    lines(0.2 * sin(angles), 0.2 * cos(angles), col = "black", lwd = 1)
+    
+    # Title
+    title(main = paste0("Dyad ", dyad_name), cex.main = 1.5)
+  }
+  
+  dev.off()
+}
+
+plot_radar(file.path(folder_plots, "radar.png"))
+```

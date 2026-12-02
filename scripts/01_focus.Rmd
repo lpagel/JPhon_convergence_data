@@ -1,0 +1,1181 @@
+---
+title: "Pre-analysis: Validation of focus elicitation"
+author: "Lena Pagel"
+date: "2026-12-02"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE
+)
+Sys.setenv(LANG = "en")
+```
+
+In this script, we are modelling the encoding of focus types in a Bayesian framework. The difference between background and corrective focus in the city target word is modelled as a function of focus type and communicative mode. This is a pre-analysis that we need to validate that words in corrective focus are produced with increased prosodic prominence, before we can move on to convergence analyses.
+
+# General preparations
+
+```{r}
+setwd(dirname(rstudioapi::getSourceEditorContext()$path))
+```
+
+Load libraries.
+
+```{r}
+library(tidyverse)
+library(brms)
+library(posterior)
+library(ggplot2)
+library(patchwork)
+library(tidybayes)
+library(latex2exp)
+library(zoo)
+library(bayesplot)
+```
+
+Define colours for plotting.
+
+```{r}
+grey <- "#7f7f7f"
+```
+
+Define paths.
+
+```{r}
+input_folder_tables <- "../data"
+output_folder_models <- "../models/01_focus"
+
+# # In case data results tables should be saved, uncomment
+output_folder_tables <- "../data/01_focus"
+
+# # In case plots should be saved, uncomment
+# output_folder_plots <- "../plots/01_focus/"
+```
+
+```{r}
+# Make sure all available cores are used parallely for computing
+options(mc.cores = parallel::detectCores())
+
+# Define dyads (for looping through all of them later)
+dyads <- sprintf("%02d", 1:15)
+params_ldmk <- c("dur_ldmk", "f0_ldmk", "lips_ldmk", "tbo_ldmk", "head_ldmk")
+params <- c("dur", "f0", "lips_a", "lips_i", "tbo", "head")
+```
+
+Get data.
+
+```{r}
+data_ldmk_full <- read_csv(file.path(input_folder_tables, "data.csv"))
+
+data_ldmk <- data_ldmk_full %>% 
+  select(utt_id, dyad, speaker_id, mode, focus, speaker, utt_no, city, city_vow,
+         dur_ldmk, f0_ldmk, head_ldmk, lips_ldmk, tbo_ldmk)
+
+factorise <- function(df) {
+  df %>% 
+  mutate(dyad = factor(dyad),
+         speaker_id = factor(speaker_id),
+         mode = factor(mode, levels = c("solo", "dialogue")),
+         speaker = factor(speaker),
+         utt_no = factor(utt_no),
+         utt_id = factor(utt_id),
+         focus = factor(focus, levels = c("background", "corrective")),
+         city = factor(city, levels = c("milano", "benali", "medina", "manila")),
+         city_vow = factor(city_vow))
+}
+data_ldmk <- factorise(data_ldmk)
+```
+
+Small data prep: For F0 and head we use a lognormal distribution (positive, skewed). But this does not allow any 0 values. Since we only have 0 in F0 in 3 cases, we tweak them to be 0.000001. 
+
+```{r}
+data_ldmk %>% filter(f0_ldmk == 0)
+
+data_ldmk$f0_ldmk[data_ldmk$f0_ldmk == 0] <- 0.000001
+
+nrow(data_ldmk %>% filter(f0_ldmk == 0))
+```
+
+# Bayesian modelling
+
+Fit models with a structure of:
+param ~ focus * mode
+
+We include random effects for speaker and city. 
+
+## Explore data
+
+We want to find out what our data look like per parameter, before fitting the models. Therefore, we want to find out about the scale of the given parameter, plot the distribution, and inspect the number of data points that we have for each condition combination within a model.
+
+```{r}
+# Find out about scale per parameter
+get_param_scales <- function(param) {
+  if (param == "lips_ldmk") {
+    data <- data_ldmk %>% group_by(city_vow)
+  }
+  else {
+    data <- data_ldmk
+  }
+  data %>% 
+    summarise(
+      min = min(!!sym(param), na.rm = T),
+      max = max(!!sym(param), na.rm = T),
+      mean = mean(!!sym(param), na.rm = T)
+    ) %>% 
+    ungroup() %>% 
+    mutate(param = param, .before = 1) %>% 
+    mutate(
+      range = max - min,
+      range4 = range / 4,
+      range6 = range / 6,
+      range10 = range / 10
+    )
+}
+param_scales <- map_dfr(params_ldmk, get_param_scales)
+param_scales
+
+# Plot histogram of distribution, with binwidth dependent on scale
+plot_distribution <- function(param) {
+  rng <- param_scales %>% 
+    filter(param == !!param) %>% 
+    summarise(range = max(max, na.rm = TRUE) - min(min, na.rm = TRUE)) %>% 
+    pull(range)
+  bw <- rng / 30
+  data_ldmk %>% 
+    ggplot(aes(x = !!sym(param))) +
+    geom_histogram(binwidth = bw) +
+    ggtitle(param) +
+    (if (param == "lips_ldmk") facet_wrap(~ city_vow) else NULL)
+}
+
+for (p in params_ldmk) {
+  print(plot_distribution(p))
+}
+
+# Find out number of data points per condition combination
+# Note that we don't have fixed effects per city, but random effects
+get_data_point_counts <- function(y_param) {
+  data_ldmk %>% 
+    group_by(speaker_id, mode, focus, city) %>% 
+    select(speaker_id, mode, focus, city, !!sym(y_param)) %>% 
+    drop_na() %>%
+    summarise(
+      !!paste0("n_", y_param) := n(),
+      .groups = "drop"
+    )
+}
+counts_list <- lapply(params_ldmk, get_data_point_counts)
+all_counts <- reduce(counts_list, left_join, by = c("speaker_id", "mode", "focus", "city"))
+
+# Plot counts
+plot_counts <- function(param) {
+  col <- paste0("n_", param)
+  all_counts %>% 
+    ggplot(aes(x = speaker_id, y = !!sym(col))) +
+    geom_text(aes(label = !!sym(col)),
+              position = position_jitter(0.1)) +
+    ggtitle(param) 
+}
+for (p in params_ldmk) {
+  print(plot_counts(p))
+}
+```
+
+## Define priors
+
+We define weakly informative priors for the main effects regression coefficients (b). We use a normal distribution centred around 0, with a SD varying per parameter due to the different scales. These priors are the result of an assessment of prior predictive checks (see below). 
+
+Note that because we will be modelling F0 & head on the lognormal() scale, the priors are also specified on the log scale. For the remaining parameters, priors are on the unit scale and interpretable intuitively as such.
+
+```{r}
+priors <- list(
+  dur = c(
+    prior(normal(430, 200), class = "Intercept"),
+    prior(normal(0, 30), class = "b")),
+  f0 = c(
+    prior(normal(log(3), 0.8), class = "Intercept"), # corresponds to centreing baseline around 3 st with 95% between 0.6 - 14.4 st
+    prior(normal(0, 0.3), class = "b"), # corresponds to 95 % of effects within 0.5 - 1.8 multiplicative of baseline in either direction (effect size of -1.3 - +2.4 st)
+    prior(exponential(1), class = "sigma")),
+  lips_a = c(
+    prior(normal(30, 15), class = "Intercept"),
+    prior(normal(0, 2), class = "b")),
+  lips_i = c(
+    prior(normal(27, 15), class = "Intercept"),
+    prior(normal(0, 2), class = "b")),
+  tbo = c(
+    prior(normal(12, 10), class = "Intercept"),
+    prior(normal(0, 1), class = "b")),
+  head = c(
+    prior(normal(log(40), 0.8), class = "Intercept"), # corresponds to centring baseline around 40 mm/s with 95% between 8 - 191 mm/s
+    prior(normal(0, 0.3), class = "b"), # corresponds to 95 % of effects within 0.5 - 1.8 multiplicative of baseline in either direction (effect size of -18 - 32 mm/s)
+  prior(exponential(1), class = "sigma"))
+)
+```
+
+## Fit models
+
+Now let's fit the models.
+
+```{r}
+# Select if models should be run (= TRUE) or loaded (= FALSE)
+# Note that models will need to be run once when first running the script
+fit_models = TRUE
+
+# Define model function
+fit_brm_models <- function(param, param_short, data) {
+  
+  # Set priors & distribution family based on param
+  these_priors <- priors[[param_short]]
+  if (param_short %in% c("f0", "head")) {
+    this_family = lognormal()
+  } else {
+    this_family = gaussian()
+  }
+  
+  # Formula
+  formula <- as.formula(str_c(
+    param,
+    "~ focus + mode + focus * mode + ",
+    
+    # Random intercept for city, 
+    "(1 | city) +",
+
+    # Random intercept and slope for focus by speaker, plus an estimated correlation between them
+    "(1 + focus * mode | speaker_id)"
+  ))
+  
+  model <- brm(
+    formula,
+    data = data,
+    family = this_family,
+    prior = these_priors,
+    
+    seed = 42,
+    chains = 4,
+    cores = parallel::detectCores(),
+    control = list(adapt_delta = 0.999, max_treedepth = 10),
+    iter = 9000, warmup = 3000)
+  return(model)
+}
+
+# Run for each of the 5 parameters
+if (fit_models == TRUE) {
+  mdl_dur <- fit_brm_models("dur_ldmk", "dur", data_ldmk)
+  save(mdl_dur, file = file.path(output_folder_models, "mdl_dur.RData"))
+} else {
+  load(file.path(output_folder_models, "mdl_dur.RData"))
+}
+if (fit_models == TRUE) {
+  mdl_f0 <- fit_brm_models("f0_ldmk", "f0", data_ldmk)
+  save(list = "mdl_f0", file = file.path(output_folder_models, "mdl_f0.RData"))
+} else {
+  load(file.path(output_folder_models, "mdl_f0.RData"))
+}
+if (fit_models == TRUE) {
+  data_sub = data_ldmk %>% filter(city_vow == "a")
+  mdl_lips_a <- fit_brm_models("lips_ldmk", "lips_a", data_sub)
+  save(list = "mdl_lips_a", file = file.path(output_folder_models, "mdl_lips_a.RData"))
+} else {
+  load(file.path(output_folder_models, "mdl_lips_a.RData"))
+}
+if (fit_models == TRUE) {
+  data_sub = data_ldmk %>% filter(city_vow == "i")
+  mdl_lips_i <- fit_brm_models("lips_ldmk", "lips_i", data_sub)
+  save(list = "mdl_lips_i", file = file.path(output_folder_models, "mdl_lips_i.RData"))
+} else {
+  load(file.path(output_folder_models, "mdl_lips_i.RData"))
+}
+if (fit_models == TRUE) {
+  mdl_tbo <- fit_brm_models("tbo_ldmk", "tbo", data_ldmk)
+  save(list = "mdl_tbo", file = file.path(output_folder_models, "mdl_tbo.RData"))
+} else {
+  load(file.path(output_folder_models, "mdl_tbo.RData"))
+}
+if (fit_models == TRUE) {
+  mdl_head <- fit_brm_models("head_ldmk", "head", data_ldmk)
+  save(list = "mdl_head", file = file.path(output_folder_models, "mdl_head.RData"))
+} else {
+  load(file.path(output_folder_models, "mdl_head.RData"))
+}
+
+# Get list of models
+list_mdls <- list(
+  dur = mdl_dur,
+  f0 = mdl_f0,
+  lips_a = mdl_lips_a,
+  lips_i = mdl_lips_i,
+  tbo = mdl_tbo,
+  head = mdl_head
+)
+```
+
+## Inspect
+
+background, solo: Intercept
+corrective, solo: Intercept + focusco
+background, dialogue: Intercept + modedialogue
+corrective, dialogue: Intercept + focusco + modedialogue + focusco:modedialogue
+
+```{r}
+# Inspect exemplary summaries
+summary(mdl_dur)
+summary(mdl_lips_a)
+summary(mdl_head)
+
+# Check priors
+prior_summary(mdl_dur)
+prior_summary(mdl_lips_a)
+prior_summary(mdl_head)
+```
+
+Check divergent transitions. (Some in lips_i, tbo and head, a bit more in lips_a.)
+
+```{r}
+check_divergences <- function(model_list) {
+  sapply(model_list, function(mod) {
+    np <- nuts_params(mod)
+    div <- subset(np, Parameter == "divergent__")
+    sum(div$Value)
+  })
+}
+
+check_divergences(list_mdls)
+
+# Get a df of models and parameters where divergent transitions occur
+get_divergences_df <- function(model_list) {
+  map_dfr(model_list, function(mod) {
+    np <- nuts_params(mod)
+    div <- np %>% filter(Parameter == "divergent__")
+    
+    tibble(
+      n_divergences = sum(div$Value)
+    )
+  }, .id = "model_name") %>%
+    filter(n_divergences > 0)
+}
+
+divergences_df <- get_divergences_df(list_mdls)
+divergences_df
+```
+
+Let's zoom into these divergent transitions using HMC diagnostics. This section relies on https://academic.oup.com/jrsssa/article/182/2/389/7070184.
+
+We create two diagnostics plots for each model where divergences occur. A parallel co-ordinates plot and a scatter plot. The first plot is created with mcmc_parcoord() and shows the draws for the three fixed effects, with divergent transitions highlighted. The second is created with mcmc_scatter() and is a bivariate plot of the fixed effects coefficients mode (y-axis) against focus (x-axis), with divergent transitions highlighted.
+
+The idea is that sometimes, stable trajectories are flagged as divergent, but these false positives can be identified by visually checking whether the samples that are generated from divergent trajectories are distributed in the same way as the non-divergent trajectories. 
+
+```{r}
+make_divergence_plots <- function(mdl, mdl_name, param) {
+  posterior_array <- as_draws_array(mdl)
+  hmc_diag <- nuts_params(mdl)
+  
+  pars_to_plot <- c("b_focusco", "b_modedialogue", "b_focusco:modedialogue")
+  
+  # Parallel coordinate plot
+  div_style_parcoord <- parcoord_style_np(div_color = "green", div_size = 0.3, div_alpha = 0.4)
+  parcoord_plot <- mcmc_parcoord(
+    posterior_array,
+    regex_pars = pars_to_plot,
+    size = 0.15,
+    alpha = 0.2,
+    np = hmc_diag,
+    np_style = div_style_parcoord
+  ) + 
+    theme_classic() +
+    ggtitle(paste(param))
+
+  # Scatter plot
+  div_style_scatter <- scatter_style_np(div_color = "green", div_size = 2.5, div_alpha = 0.75)
+  scatter_plot <- mcmc_scatter(
+    posterior_array,
+    pars = c("b_focusco", "b_modedialogue"),
+    np = hmc_diag,
+    np_style = div_style_scatter,
+    size = 1.5,
+    alpha = 2/3
+  ) + 
+    theme_classic() +
+    ggtitle(paste(param))
+  
+  list(parcoord = parcoord_plot, scatter = scatter_plot)
+}
+
+# Create plots per model
+params_with_divs <- unique(divergences_df$model_name)
+plots_list <- map(params_with_divs, function(param) {
+  mdl <- list_mdls[[param]]
+  make_divergence_plots(mdl, param, param)
+})
+plots_list <- divergences_df %>%
+  filter(n_divergences > 0) %>%
+  mutate(
+    # Get the actual model object from the flat list
+    mdl_obj = map(model_name, ~ list_mdls[[.x]]),
+
+    # Generate the divergence plots
+    plots = map2(
+      mdl_obj, model_name,
+      ~ make_divergence_plots(.x, .y, .y)  # use model_name as param
+    ),
+
+    # Combine parcoord + scatter for each model
+    combined = map(plots, ~ .x$parcoord | .x$scatter)
+  )
+
+# Combine into one plot
+all_plots_layout <- wrap_plots(plots_list$combined, ncol = 4) +
+  plot_annotation(
+    title = "Divergence diagnostics – parallel co-ordinates and scatter plots",
+    theme = theme(plot.title = element_text(size = 18, face = "bold"))
+  )
+
+# # Save
+# ggsave(
+#   file.path(output_folder_plots, "model_checks", "divergences_diagnostics.png"),
+#   all_plots_layout, width = 16, height = 2
+# )
+```
+
+What to look out for?
+If an HMC algorithm were struggling to fit the respective model, the divergences would be clustered in the parameter space. We would observe a pattern in the divergences. If we do not, this indicates that the divergences that are found are most probably false positive results. Here, they look randomly distributed in all cases. 
+
+Now, on to the next check, if any Rhats (rounded to two decimals) are above 1.00. (only some in lips_a and lips_i, however none above 1.01.)
+
+```{r}
+check_rhat <- function(model_list) {
+  sapply(model_list, function(mod) {
+    sum(round(posterior::rhat(mod), 2) > 1.00, na.rm = TRUE)
+  })
+}
+
+check_rhat(list_mdls)
+
+check_rhat2 <- function(model_list) {
+  sapply(model_list, function(mod) {
+    sum(round(posterior::rhat(mod), 2) > 1.01, na.rm = TRUE)
+  })
+}
+
+check_rhat2(list_mdls)
+```
+
+Check if any bulk and tail effect size (ESS) are below 100. (None.)
+
+```{r}
+check_ess <- function(model_list, threshold = 100) {
+  do.call(rbind, lapply(names(model_list), function(name) {
+    mod <- model_list[[name]]
+    
+    bulk_vals <- as_draws_df(mod) %>% summarise_draws("ess_bulk")
+    tail_vals <- as_draws_df(mod) %>% summarise_draws("ess_tail")
+    
+    # Count how many parameters fall below the threshold
+    bulk_lt <- sum(bulk_vals$ess_bulk < threshold, na.rm = TRUE)
+    tail_lt <- sum(tail_vals$ess_tail < threshold, na.rm = TRUE)
+    
+    data.frame(model = name, bulk_lt_thresh = bulk_lt, tail_lt_thresh = tail_lt)
+  }))
+}
+
+check_ess(list_mdls)
+```
+
+Look at trace plots (on the right). (Chains seem to have mixed well in all models.)
+
+```{r}
+lapply(list_mdls, plot)
+```
+
+Now let's check if the models could have generated the data by creating posterior predictive simulations (based on the model) and comparing it to the actual data. The blue lines are the simulated data, the black line the actual data. The black line should fall mostly into the blue lines. (All six models look good.)
+
+```{r}
+postpred_plots <- lapply(names(list_mdls), function(model_name) {
+  pp <- pp_check(list_mdls[[model_name]], ndraws = 100) +
+    ggtitle(model_name) +
+    theme(plot.title = element_text(size = 10)) +
+    theme_classic()
+  return(pp)
+})
+  
+# Combine all 6 plots into one figure
+postpred_plot <- wrap_plots(postpred_plots, ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Posterior predictive distributions",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold"),
+      legend.position = "right")
+  )
+
+# Inspect
+postpred_plot
+
+# # Save
+# ggsave(file.path(output_folder_plots, "model_checks/postpred.png"), postpred_plot,
+#        width = 10, height = 6, dpi = 600)
+```
+
+## Evaluate priors
+
+Perform prior predictive checks: We visualize simulations from the prior marginal distribution of the data (i.e. the predictions) and compare it to the observed data, to check the consistency of our expertise (in setting the priors) for the given data set. We do not want to find large inconsistencies between this distribution and our observed measurements. 
+
+This section relies on https://pablobernabeu.github.io/2022/bayesian-workflow-prior-determination-predictive-checks-and-sensitivity-analyses/.
+
+First, we fit our prior-only models.
+
+```{r}
+# This only needs to be run the first time the script is run. Then, this section can be skipped, saved models can be loaded below.
+
+# Define model function
+fit_brm_priorpred_models <- function(param, param_short, data) {
+  
+  # Set priors & distribution family based on param
+  these_priors <- priors[[param_short]]
+  if (param_short %in% c("f0", "head")) {
+    this_family = lognormal()
+  } else {
+    this_family = gaussian()
+  }
+
+  # Formula
+  formula <- as.formula(str_c(
+    param,
+    "~ focus + mode + focus * mode + ",
+    
+    # Random intercept for city, 
+    "(1 | city) +",
+
+    # Random intercept and slope for focus by speaker, plus an estimated correlation between them
+    "(1 + focus * mode | speaker_id)"
+  ))
+  
+  model <- brm(
+    formula,
+    data = data,
+    family = this_family,
+    prior = these_priors,
+    
+    # This is important to perform the prior predictive checks (different from full model)
+    sample_prior = "only",
+    
+    seed = 42,
+    chains = 4,
+    cores = parallel::detectCores(),
+    control = list(adapt_delta = 0.999, max_treedepth = 10),
+    iter = 4500, warmup = 1500) # half from the original model
+  return(model)
+}
+
+# Run for each parameter
+mdls_priorpred_dur <- fit_brm_priorpred_models("dur_ldmk", "dur", data_ldmk)
+mdls_priorpred_f0 <- fit_brm_priorpred_models("f0_ldmk", "f0", data_ldmk)
+mdls_priorpred_lips_a <- fit_brm_priorpred_models("lips_ldmk", "lips_a", data_ldmk %>% filter(city_vow == "a"))
+mdls_priorpred_lips_i <- fit_brm_priorpred_models("lips_ldmk", "lips_i", data_ldmk %>% filter(city_vow == "i"))
+mdls_priorpred_tbo <- fit_brm_priorpred_models("tbo_ldmk", "tbo", data_ldmk)
+mdls_priorpred_head <- fit_brm_priorpred_models("head_ldmk", "head", data_ldmk)
+
+# Save
+saveRDS(mdls_priorpred_dur, 
+        file = file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_dur.rds"))
+saveRDS(mdls_priorpred_f0, 
+        file = file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_f0.rds"))
+saveRDS(mdls_priorpred_lips_a, 
+        file = file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_lips_a.rds"))
+saveRDS(mdls_priorpred_lips_i, 
+        file = file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_lips_i.rds"))
+saveRDS(mdls_priorpred_tbo, 
+        file = file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_tbo.rds"))
+saveRDS(mdls_priorpred_head, 
+        file = file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_head.rds"))
+```
+
+If not run, load prior-only models.
+
+```{r}
+mdls_priorpred_dur <- readRDS(
+  file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_dur.rds"))
+mdls_priorpred_f0 <- readRDS(
+  file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_f0.rds"))
+mdls_priorpred_lips_a <- readRDS(
+  file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_lips_a.rds"))
+mdls_priorpred_lips_i <- readRDS(
+  file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_lips_i.rds"))
+mdls_priorpred_tbo <- readRDS(
+  file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_tbo.rds"))
+mdls_priorpred_head <- readRDS(
+  file.path(output_folder_models, "prior_only_mdls/mdls_priorpred_head.rds"))
+```
+
+Now, let's inspect them.
+
+```{r}
+# Get list of model lists
+list_mdls_priorpred <- list(
+  dur = mdls_priorpred_dur,
+  f0 = mdls_priorpred_f0,
+  lips_a = mdls_priorpred_lips_a,
+  lips_i = mdls_priorpred_lips_i,
+  tbo = mdls_priorpred_tbo,
+  head = mdls_priorpred_head
+  )
+
+# Plot
+priorpred_plots <- lapply(names(list_mdls_priorpred), function(model_name) {
+  
+  # Create 4 plots
+  draws_plot <- pp_check(list_mdls_priorpred[[model_name]], ndraws = 200) +
+    ggtitle(paste0(model_name, " - draws")) +
+    theme(plot.title = element_text(size = 10)) +
+    {
+      if (model_name %in% c("f0", "head")) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+    theme_classic()
+  
+  min_plot <- pp_check(list_mdls_priorpred[[model_name]], type = "stat", stat = "min") +
+    xlab(NULL) +
+    ggtitle(paste0(model_name, " - min")) +
+    theme(plot.title = element_text(size = 10)) +
+    {
+      if (model_name %in% c("f0", "head")) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+    theme_classic()
+  
+  mean_plot <- pp_check(list_mdls_priorpred[[model_name]], type = "stat", stat = "mean") +
+    xlab(NULL) +
+    ggtitle(paste0(model_name, " - mean")) +
+    theme(plot.title = element_text(size = 10)) +
+    {
+      if (model_name %in% c("f0", "head")) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+    theme_classic()
+  
+  max_plot <- pp_check(list_mdls_priorpred[[model_name]], type = "stat", stat = "max") +
+    xlab(NULL) +
+    ggtitle(paste0(model_name, " - max")) +
+    theme(plot.title = element_text(size = 10)) +
+    {
+      if (model_name %in% c("f0", "head")) {
+        scale_x_log10()
+      } else {
+        NULL
+      }
+    } +
+    theme_classic()
+  
+  # Combine vertically (4 rows)
+  draws_plot / min_plot / mean_plot / max_plot
+})
+
+# Combine all 6 plots into one figure
+priorpred_plot <- wrap_plots(priorpred_plots, ncol = 3, guides = "collect") +
+  plot_annotation(
+    title = "Prior predictive distributions",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold"),
+      legend.position = "bottom")
+  )
+
+# Inspect
+priorpred_plot
+
+# # Save
+# ggsave(file.path(output_folder_plots, "model_checks/priorpred.png"), 
+#        priorpred_plot, width = 12, height = 15)
+```
+
+How to interpret the plots: These plots show the distribution, maximum, mean and minimum values of the observed data (\(y\), black line) and those of the predicted distribution (\(y_{rep}\), which stands for replications of the outcome, blue bins). The way of interpreting these plots is by comparing the observed data to the predicted distribution. The ideal scenario per plot is to have the respective observed minimum/mean/maximum value (\(y\)) overlap with the respective minimum/mean/maximum value if the predicted distribution (\(y_{rep}\)). While the overlap need not be absolute, the closer the observed and the predicted values are on the x-axis, the better.
+
+Prior evaluation: The priors (based on our expertise) seem to match the observed data well. The observed min/mean/max values are generally well-aligned, or at least not to far from, the mode of the prior distribution. This means we can keep them priors as they currently are.
+
+```{r}
+# Empty workspace
+rm(list_mdls_priorpred, mdls_priorpred_dur, mdls_priorpred_f0, mdls_priorpred_lips_a, mdls_priorpred_lips_i, mdls_priorpred_tbo, mdls_priorpred_head, priorpred_plot)
+```
+
+# Extract results
+
+### Conditional means
+
+We want predicted means for combinations of predictors (the conditional model means that include random effects prediction for the conditioning values). They are extracted from the model using the conditional_effects() function from brms. It computes posterior expected predictions for focus-mode pairs and summarises those posterior draws with point estimates and uncertainty. 
+
+In more detail: 
+A grid is built for all combinations of focus and mode, and for any other predictors in the model it picks default conditioning values (by default continuous predictors are set to their mean, factors to their reference level). Using "method = "posterior_epred"", posterior expected predictions are computed for each row of the grid (posterior draws of the expected value, i.e. the mean of the posterior predictive distribution). These posterior draws are summarised in terms of estimate, error, lower and upper CI boundaries (set to 95% here). Using "robust = FALSE" means the point estimate is the mean of the posterior draws, the error is the standard deviation, and CI is the quantile (instead of median, median absolute deviation, and HDI).
+
+The conditional means are always on the response scale, also for F0 and head (st and mm/s).
+
+```{r}
+# Calculate
+extract_ce <- function(mdl) {
+  conditional_effects(
+    mdl,
+    effects = "focus:mode",
+    prob = 0.95,
+    robust = FALSE,
+    method = "posterior_epred"
+  )
+}
+  
+# Run for all models in the list
+extract_all_ce <- function(models_list) {
+  result <- list()
+  for (mdl_name in names(models_list)) {
+    param <- mdl_name
+    ce <- extract_ce(models_list[[mdl_name]])
+    result[[mdl_name]] <- list(
+      param = param,
+      mdl_name = mdl_name,
+      ce = ce
+    )
+  }
+  return(result)
+}
+
+ce_all <- extract_all_ce(list_mdls)
+
+# Inspect - plot exemplary
+ce_all[["dur"]]$ce
+ce_all[["dur"]]$ce[[1]]
+ce_all[["f0"]]$ce
+ce_all[["f0"]]$ce[[1]]
+ce_all[["lips_a"]]$ce
+ce_all[["lips_a"]]$ce[[1]]
+ce_all[["head"]]$ce
+ce_all[["head"]]$ce[[1]]
+
+# Turn into df, getting point estimates, lower and upper CIs
+ce_into_df <- function(ce_entry) {
+  ce_entry$ce[[1]] %>%
+    select(focus, mode, estimate__, lower__, upper__) %>%
+    mutate(
+      param = ce_entry$param
+    )
+}
+
+cond_means_df <- bind_rows(lapply(ce_all, ce_into_df))
+
+# Renaming
+cond_means_df <- cond_means_df %>% 
+  rename(mu = estimate__,
+         mu_lci = lower__,
+         mu_hci = upper__) %>% 
+  select(param, focus, mode, mu, mu_lci, mu_hci)
+```
+
+### Posterior distributions
+
+Extract posterior samples.
+
+```{r}
+# Define function to get posterior draws
+extract_posteriors <- function(mdl, mdl_name) {
+  draws <- as_draws_df(mdl) %>% 
+    mutate(
+      param = mdl_name
+    )
+  return(draws)
+}
+
+# Run for all models in list
+posterior_df_wide <- bind_rows(
+  lapply(names(list_mdls), function(nm) {
+    extract_posteriors(list_mdls[[nm]], mdl_name = nm)
+  })
+)
+
+# Compute focus differences
+posterior_df_wide <- posterior_df_wide %>% 
+  mutate(
+    co_solo = b_focusco, # co in solo relative to ba in solo
+    co_dialogue = b_focusco + `b_focusco:modedialogue`, # co in dialogue relative to ba in dialogue
+  )
+
+# Get into long format
+posterior_df <- posterior_df_wide %>%
+  select(.draw, param, 
+         co_solo,
+         co_dialogue) %>%
+  pivot_longer(
+    cols = c(starts_with("corrective_")),
+    names_to = "effect",
+    values_to = "estimate"
+  ) %>%
+  mutate(effect = factor(effect, levels = c(
+    "corrective_solo",
+    "corrective_dialogue"
+  )))
+```
+
+Now we want to get point estimates and CIs for the effects of focus in solo and in dialogue.
+
+```{r}
+# Get point estimates as posterior means
+posterior_summary_df <- posterior_df %>%
+  group_by(param, effect) %>%
+  summarise(
+    beta_hat = mean(estimate),
+    beta_lci = quantile(estimate, 0.025),
+    beta_hci = quantile(estimate, 0.975),
+    .groups = "drop"
+  ) %>% 
+  mutate(
+    mode = case_when(
+      effect == "corrective_solo" ~ "solo",
+      effect == "corrective_dialogue" ~ "dialogue"
+    )
+  ) %>% 
+  select(-effect)
+```
+
+### Hypothesis testing
+
+We want to test whether there is a focus effect in the solo and in the dialogue condition. Additionally, we are interested whether overall value levels are lower in dialogue than in solo, which we will examine based on the background condition as a kind of baseline.
+
+We define the hypotheses:
+
+- Hyp. 1: Effect of communicative mode. 
+- Hyp. 2: Effect of focus in solo.
+- Hyp. 3: Effect of focus in dialogue.
+
+```{r}
+hyps <- list(
+  hyp1 <- "Intercept + modedialogue < Intercept", # same as modedialogue < 0
+  hyp2 <- "Intercept + focusco > Intercept", # same as focusco > 0
+  hyp3 <- "Intercept + modedialogue + focusco + focusco:modedialogue > Intercept + modedialogue" # same as focusco + focusco:modedialogue > 0
+)
+```
+
+Let's compute posterior probability of these hypotheses per parameter.
+
+```{r}
+# Compute probabilities of the hypotheses
+test_hypotheses <- function(list_mdls, hyps) {
+  result <- list()
+  
+  for (mdl_name in names(list_mdls)) {
+    mdl <- list_mdls[[mdl_name]]
+    param <- mdl_name
+    
+    # Go through hypotheses
+    for (i in seq_along(hyps)) {
+      hyp_expr <- hyps[[i]]
+      hyp_label <- names(hyps)[i] %||% paste0("hyp", i)
+      
+      # Run hypothesis test
+      h <- hypothesis(mdl, hyp_expr)
+      
+      # Some wrangling
+      hyp_df <- h$hypothesis %>%
+        as_tibble() %>%
+        rename(
+          est = Estimate,
+          ci_low = `CI.Lower`,
+          ci_high = `CI.Upper`,
+          prob = `Post.Prob`
+        ) %>%
+        mutate(
+          param = mdl_name,
+          hypothesis = hyp_label,
+          star = case_when(
+            prob >= 0.999 ~ "***",
+            prob >= 0.99 ~ "**",
+            prob >= 0.95 ~ "*",
+            prob >= 0.9 ~ ".",
+            TRUE ~ ""
+          )
+        ) %>%
+        select(param, hypothesis, est, ci_low, ci_high, prob, star)
+      
+      result <- append(result, list(hyp_df))
+    }
+  }
+  
+  bind_rows(result)
+}
+
+# Run
+hypothesis_results_df_full <- test_hypotheses(list_mdls, hyps)
+
+# Reduce to relevant
+hypothesis_results_df <- hypothesis_results_df_full %>% 
+  filter(hypothesis %in% c("hyp2", "hyp3")) %>% 
+  mutate(
+    mode = case_when(
+      hypothesis == "hyp2" ~ "solo",
+      hypothesis == "hyp3" ~ "dialogue"
+    )
+  )
+
+# Add point estimates of differences
+betas_hypothesis_results_df <- hypothesis_results_df %>% 
+  left_join(posterior_summary_df, by = c("param", "mode")) %>% 
+  select(param, mode, hypothesis, beta_hat, beta_lci, beta_hci, prob, star)
+```
+
+### Save / Load dfs
+
+```{r}
+write_csv(cond_means_df, file.path(output_folder_tables, "cond_means.csv"))
+write_csv(posterior_df, file.path(output_folder_tables, "posterior_draws.csv"))
+write_csv(betas_hypothesis_results_df, file.path(output_folder_tables, "betas_hypothesis_results.csv"))
+```
+
+If the section above is not run, load dfs.
+
+```{r}
+cond_means_df <- read_csv(file.path(output_folder_tables, "cond_means.csv"))
+posterior_df <- read_csv(file.path(output_folder_tables, "posterior_draws.csv"))
+betas_hypothesis_results_df <- read_csv(file.path(output_folder_tables, "betas_hypothesis_results.csv"))
+```
+
+In any case, turn some columns into factors.
+
+```{r}
+factorise <- function(df) {
+  df <- df %>%
+    mutate(
+      param = factor(param)
+    )
+  if ("mode" %in% names(df)) {
+    df <- df %>%
+      mutate(mode = factor(mode, levels = c("solo", "dialogue")))
+  }
+  if ("focus" %in% names(df)) {
+    df <- df %>%
+      mutate(focus = factor(focus, levels = c("background", "corrective")))
+  }
+  return(df)
+}
+
+cond_means_df <- factorise(cond_means_df)
+posterior_df <- factorise(posterior_df)
+betas_hypothesis_results_df <- factorise(betas_hypothesis_results_df)
+```
+
+# Plot results
+
+We plot the between-focus differences in the two communicative modes. Plots include conditional means on the left and posterior distributions of the difference per mode on the right.
+
+```{r}
+# List of argument contents
+meta_info <- list(
+  dur = list(
+    title = "Word duration", 
+    ylab_name = "duration (ms)", 
+    xlab_name = "duration (ms)"),
+  f0 = list(
+    title = "F0 excursion", 
+    ylab_name = "F0 (st)", 
+    xlab_name = "F0 (log)"),
+  lips_a = list(
+    title = "Lip aperture in /a/", 
+    ylab_name = "lip distance (mm)", 
+    xlab_name = "lip distance (mm)"),
+  lips_i = list(
+    title = "Lip aperture in /i/", 
+    ylab_name = "lip distance (mm)", 
+    xlab_name = "lip distance (mm)"),
+  tbo = list(
+    title = "Tongue body displacement", 
+    ylab_name = "vert. tongue body (mm)", 
+    xlab_name = "vert. tongue body (mm)"),
+  head = list(
+    title = "Head velocity", 
+    ylab_name = "head velocity (mm/s)", 
+    xlab_name = "head velocity (log)")
+)
+```
+
+## Conditional means
+
+Some preparations...
+
+```{r}
+# Get y-axis limits per param
+get_ylims <- function(y_param) {
+  data <- cond_means_df %>% 
+    filter(param == y_param)
+  c(
+    min(data[["mu_lci"]], na.rm = TRUE), 
+    max(data[["mu_hci"]], na.rm = TRUE)
+  )
+}
+ylims_list <- setNames(lapply(params, get_ylims), params)
+```
+
+Now let's plot.
+
+```{r}
+# Create function to plot
+plot_cm <- function(y_param, title_name, yaxis_title) {
+  # Data prep
+  df_sub <- cond_means_df %>% filter(param == y_param)
+  ylims <- ylims_list[[y_param]]
+  mode_labels_ypos <- ylims[1] - ((ylims[2] - ylims[1]) / 4)
+  
+  # Plot
+  ggplot(df_sub, aes(x = interaction(focus, mode), y = mu, 
+                     colour = interaction(focus, mode), group = mode)) +
+    # What to plot
+    geom_errorbar(aes(ymin = mu_lci, ymax = mu_hci), linewidth = .6, width = .2) +
+    geom_point(size = 3, stroke = 1) +
+    # Axes
+    # labs(title = title_name, y = yaxis_title, x = "") +
+    labs(title = NULL, y = yaxis_title, x = "") +
+    scale_x_discrete(name = NULL, limits = c("background.solo", "corrective.solo", "background.dialogue", "corrective.dialogue"), 
+                     labels = c("BG", "CF", "BG", "CF")) +
+    coord_cartesian(ylim = ylims, xlim = c(1, 4), clip = "off") +
+    annotate("text", c(1.5, 3.5), y = mode_labels_ypos, label = c("solo", "dialogue"), fontface = 1, size = 4) +
+    # Appearance
+    scale_colour_manual(name = NULL, limits = c("background.solo", "corrective.solo", "background.dialogue", "corrective.dialogue"), 
+                        values = c(royalblue3, darkorange3, royalblue3, darkorange3)) +
+    theme_classic()+
+    theme(
+      plot.margin = unit(c(0.2, 0.2, 1.0, 0.2), "cm"),
+      legend.position = "none",
+      plot.title = element_text(face = "bold", size = 12)
+    ) 
+}
+
+# Run for all models
+cm_plots <- list()
+for (param_name in params) {
+  cm_plots[[param_name]] <- plot_cm(
+    y_param = param_name,
+    title_name = meta_info[[param_name]]$title,
+    yaxis_title = meta_info[[param_name]]$ylab_name
+  )
+}
+
+# Inspect exemplary
+cm_plots[["dur"]]
+```
+
+## Posterior distributions
+
+To the right side, we want to plot posterior difference distributions of three comparisons corresponding to our three hypotheses.
+
+Some preparations...
+
+```{r}
+# Get x-axis limits per param
+get_xlims <- function(y_param) {
+  data <- posterior_df %>% 
+    filter(param == y_param,
+           effect %in% c("corrective_solo", "corrective_dialogue"))
+  c(
+    min(data[["estimate"]], na.rm = TRUE), 
+    max(data[["estimate"]], na.rm = TRUE)
+  )
+}
+xlims_list <- setNames(lapply(params, get_xlims), params)
+
+# Turn columns into factors
+posterior_df_sub <- posterior_df %>% 
+  filter(effect %in% c("corrective_solo", "corrective_dialogue")) %>% 
+  mutate(
+    effect = factor(effect, levels = c("corrective_solo", "corrective_dialogue"))
+  )
+```
+
+And plot.
+
+```{r}
+plot_pd <- function(y_param) {
+  # Data prep
+  df_sub <- posterior_df_sub %>% 
+    filter(param == y_param)
+  xlims <- xlims_list[[y_param]]
+  prob_labels_xpos <- xlims[2] + ((xlims[2] - xlims[1]) / 4)
+  xlab_name <- meta_info[[y_param]]$xlab_name
+  
+  # Get posterior probabilities
+  prob_vec <- betas_hypothesis_results_df %>%
+    filter(param == y_param) %>%
+    arrange(mode) %>%
+    mutate(
+      prob_text = case_when(
+        mode == "solo" ~ paste0("$\\textit{P}(\\textit{β_s} > 0$) = ", sprintf("%.2f", prob)),
+        mode == "dialogue" ~ paste0("$\\textit{P}(\\textit{β_d} > 0$) = ", sprintf("%.2f", prob))
+      )
+    ) %>%
+    pull(prob_text)
+  prob_solo <- prob_vec[1]
+  prob_dialogue <- prob_vec[2]
+    
+  # Plot
+  ggplot(df_sub, aes(y = as.numeric(fct_rev(effect)), x = estimate, fill = effect)) +
+    # What to plot
+    stat_halfeye(orientation = "horizontal", point_size = 2,  .width = c(.95), point_interval = "mean_qi") +
+    # Axes
+    scale_y_continuous(name = NULL, breaks = seq(from = 2.4, to = 1.4, by = -1), labels = c("focus effect\nin solo", "focus effect\nin dialogue")) +
+    scale_x_continuous(name = xlab_name) +
+    coord_cartesian(ylim = c(1, 3), clip = "off") +
+    # Annotations
+    annotate("text", x = prob_labels_xpos, y = 2.4, size = 3, label = as.character(TeX(prob_solo)), parse = TRUE, hjust = 1, family = "Charis SIL") +
+    annotate("text", x = prob_labels_xpos, y = 1.4, size = 3, label = as.character(TeX(prob_dialogue)), parse = TRUE, hjust = 1, family = "Charis SIL") +
+    # Appearance
+    geom_vline(xintercept = 0, linewidth = 0.5, linetype = "dashed") +
+    scale_fill_manual(values = c(grey, grey), guide = "none") +
+    theme_classic() +
+    theme(axis.ticks.y = element_blank())
+}
+
+# Run for all models
+pd_plots <- list()
+for (param_name in params) {
+  pd_plots[[param_name]] <- plot_pd(
+    y_param = param_name
+  )
+}
+pd_plots[["lips_a"]]
+```
+
+## Layout & Save
+
+```{r}
+cmpd_plots <- list()
+
+# Assemble plots per parameter with titles
+for (param_name in params) {
+  
+  # Workaround: Create small title plot
+  title_plot <- ggplot() +
+    annotate("text", x = 0.5, y = 0.5, label = meta_info[[param_name]]$title, size = 4, fontface = "bold") +
+    theme_void()
+  
+  # Combine title + plots
+  row_plot <- title_plot / (cm_plots[[param_name]] | pd_plots[[param_name]]) +
+    plot_layout(heights = c(0.12, 1), widths = c(0.4, 0.6))
+  
+  # One layout per parameter
+  cmpd_plots[[param_name]] <- row_plot
+}
+
+# Split into two halves
+cmpd_plots_part1 <- cmpd_plots[1:3]
+cmpd_plots_part2 <- cmpd_plots[4:6]
+
+# Combine parameter layouts into 2 big layouts
+cmpd_layout_part1 <- wrap_plots(cmpd_plots_part1, ncol = 1, guides = "collect") +
+  plot_layout(heights = rep(1, length(cmpd_plots_part1)))
+cmpd_layout_part2 <- wrap_plots(cmpd_plots_part2, ncol = 1, guides = "collect") +
+  plot_layout(heights = rep(1, length(cmpd_plots_part2)))
+
+# # Save
+# ggsave(file.path(output_folder_plots, "cmpd_params_part1.png"), cmpd_layout_part1, width = 8, height = 10, dpi = 600)
+# ggsave(file.path(output_folder_plots, "cmpd_params_part2.png"), cmpd_layout_part2, width = 8, height = 10, dpi = 600)
+```
